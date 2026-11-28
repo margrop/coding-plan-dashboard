@@ -6,7 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Google AI quota lookups continue to the next host when a proxy or Google
+  host drops the connection, instead of failing the account outright.
+- Codex new-api business errors now show the provider's `message`.
+
 ### Added
+- Read-only `GET /api/summary` with each visible account's headline quota and
+  status for Home Assistant and other home dashboards.
 - Initial public release.
 - Single-page dashboard for Codex, MiniMax, Volcengine AgentPlan /
   CodingPlan, Kimi Code, LongCat, Qianwen AI and Google AI (Gemini 3.5 Flash).

@@ -25,6 +25,20 @@
 - Check command exit codes, stderr and expected output. Treat any `fatal:` output as failure even if an outer command exits successfully.
 - GitHub requires the `Parser (Node)` and `Server (Python)` checks. Preserve branch protection and wait for both before updating `main`.
 
+## Live Verification
+
+- Runtime data under the deployment `data/` directory is user state, not test
+  fixture. Never write defaults, empty arrays or synthetic ids into `/api/order`,
+  `/api/hidden`, `/api/requests` or `/api/snapshot` on a live deployment.
+- Before any state-changing verification, read the current value and keep it. Restore
+  that exact saved value afterwards; do not reset it to empty because the test finished.
+- Report the before and after values of every mutated field so a change is visible.
+- Prefer an isolated local server with fixture data, or a dedicated throwaway account id
+  that is appended to the saved list and removed by id.
+- Never reuse a real account id as a test subject for deletion or mutation checks.
+- Treat an unconfirmed restore as an incident: state the risk and the recovery path
+  instead of describing the run as clean.
+
 ## Repository Synchronization
 
 - The Gitea development repository retains its complete history. Publish each requested GitHub synchronization as one reviewed commit based on the current GitHub `main`.
@@ -42,6 +56,8 @@
 - Keep persistent runtime data under `/docker/coding_plan_quota_dashboard/data/`.
 - Verify `http://<DEPLOY_HOST>:8080/` returns HTTP 200 after deployment; substitute the actual host privately, never commit it.
 - Verify the affected UI or provider flow as well; HTTP 200 alone does not prove the feature works.
+- Follow the Live Verification rules when testing against a deployed instance; a
+  verification run must leave every user state file with its original values and order.
 - Quote remote SSH command strings to prevent local expansion of remote variables or command substitutions; prefer a remote script for complex commands.
 - For remote background jobs, check process state for zombies as well as completion logs and artifacts; `kill -0` alone is insufficient.
 

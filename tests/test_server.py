@@ -14,6 +14,7 @@ from server import (
     load_results,
     load_order,
     load_snapshot,
+    load_hidden,
     kimi_refresh_headers_for_token,
     merge_kimi_verification_curl,
     merge_minimax_verification_curl,
@@ -23,6 +24,7 @@ from server import (
     refresh_kimi_access_token,
     save_credentials,
     save_order,
+    save_hidden,
     save_requests,
     save_results,
     save_snapshot,
@@ -345,6 +347,113 @@ class CurlImportTest(unittest.TestCase):
         self.assertTrue(provider_response_ok("minimax", 200, '{"base_resp":{"status_code":0,"status_msg":"success"}}'))
         self.assertTrue(provider_response_ok("minimax", 200, '{"model_remains":[]}'))
 
+    def test_newapi_codex_business_error_reports_message(self):
+        from server import provider_response_ok, provider_response_error
+        body = '{"success":false,"message":"upstream request failed"}'
+        for source in ("codexNewApi", "codexNewApiCredits"):
+            self.assertFalse(provider_response_ok(source, 200, body))
+            self.assertEqual(provider_response_error(source, body), "upstream request failed")
+        self.assertEqual(provider_response_error("codexNewApi", "[]"), "")
+
+    def test_merges_minimax_headers_across_domain_aliases(self):
+        for old_host, new_host in (
+            ("www.minimaxi.com", "www.minimax.cn"),
+            ("www.minimax.cn", "www.minimaxi.com"),
+        ):
+            with self.subTest(old_host=old_host, new_host=new_host):
+                existing_url = f"https://{old_host}/backend/account/token_plan/remains_percent?scope=saved"
+                existing = f"curl '{existing_url}' -H 'cookie: _token=REDACTED_OLD' --data-raw '{{\"scope\":\"saved\"}}'"
+                verification = f"curl --url 'https://{new_host}/backend/account/token_plan/remains_percent' -b '_token=REDACTED_NEW; minimax_group_id_v2=REDACTED_GROUP' -H 'origin: https://platform.minimax.cn' -H 'x-group-id: REDACTED_GROUP'"
+
+                merged = merge_minimax_verification_curl(existing, verification)
+                url, args = parse_curl(merged)
+                request, _ = build_http_request(args)
+
+                self.assertEqual(url, existing_url)
+                self.assertEqual(request.method, "POST")
+                self.assertEqual(request.data, b'{"scope":"saved"}')
+                self.assertEqual(request.get_header("Cookie"), "_token=REDACTED_NEW; minimax_group_id_v2=REDACTED_GROUP")
+                self.assertEqual(request.get_header("Origin"), "https://platform.minimax.cn")
+                self.assertEqual(request.get_header("X-group-id"), "REDACTED_GROUP")
+                self.assertNotIn("REDACTED_OLD", merged)
+
+    def test_minimax_alias_update_still_restricts_endpoint(self):
+        existing = "curl 'https://www.minimaxi.com/backend/account/token_plan/remains_percent' -b '_token=REDACTED_OLD'"
+        for url in (
+            "https://www.minimax.cn/backend/account/other",
+            "https://www.minimax.cn:8443/backend/account/token_plan/remains_percent",
+            "http://www.minimax.cn/backend/account/token_plan/remains_percent",
+            "https://www.minimax.cn.example.com/backend/account/token_plan/remains_percent",
+            "https://www.kimi.com/apiv2/kimi.gateway.membership.v2.MembershipService/GetSubscriptionStats",
+        ):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                merge_minimax_verification_curl(existing, f"curl '{url}' -b '_token=REDACTED_NEW'")
+
+    def test_updates_existing_minimax_from_new_domain_without_changing_other_state(self):
+        from io import BytesIO
+        from server import DashboardHandler
+        from unittest.mock import patch
+
+        existing_url = "https://www.minimaxi.com/backend/account/token_plan/remains_percent"
+        existing = f"curl '{existing_url}' -b '_token=REDACTED_OLD' --data-raw '{{}}'"
+        verification = "curl --url 'https://www.minimax.cn/backend/account/token_plan/remains_percent' -b '_token=REDACTED_NEW'"
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = {name + "_path": Path(tmp) / (name + ".json") for name in ("requests", "results", "snapshot", "order", "hidden", "credentials")}
+            accounts = {"acc_fixture_mm": {"source": "minimax", "label": "Fixture", "curl": existing, "updatedAt": "2026-01-01"}, "acc_fixture_other": {"source": "kimi", "curl": "REDACTED_OTHER"}}
+            save_requests(paths["requests_path"], accounts)
+            for name in ("results", "snapshot", "order", "hidden", "credentials"):
+                save_snapshot(paths[name + "_path"], {"fixture": name})
+            before = {name: path.read_bytes() for name, path in paths.items()}
+            body = json.dumps({"id": "acc_fixture_mm", "minimaxVerificationCurl": verification}).encode()
+            handler = DashboardHandler.__new__(DashboardHandler)
+            handler.path = "/api/requests"
+            handler.headers = {"Content-Length": str(len(body))}
+            handler.rfile = BytesIO(body)
+            handler.send_json = lambda payload: setattr(handler, "captured", payload)
+            handler.send_error = lambda code, message=None: self.fail(f"HTTP {code}: {message}")
+
+            with patch.multiple(DashboardHandler, **paths):
+                DashboardHandler.do_POST(handler)
+
+            self.assertEqual(handler.captured["id"], "acc_fixture_mm")
+            self.assertEqual(handler.captured["source"], "minimax")
+            saved = load_requests(paths["requests_path"])
+            self.assertEqual(list(saved), list(accounts))
+            self.assertEqual(saved["acc_fixture_other"], accounts["acc_fixture_other"])
+            self.assertEqual(saved["acc_fixture_mm"]["label"], "Fixture")
+            url, args = parse_curl(saved["acc_fixture_mm"]["curl"])
+            request, _ = build_http_request(args)
+            self.assertEqual(url, existing_url)
+            self.assertEqual(request.data, b'{}')
+            self.assertEqual(request.get_header("Cookie"), "_token=REDACTED_NEW")
+            for name, path in paths.items():
+                if name != "requests_path":
+                    self.assertEqual(path.read_bytes(), before[name])
+
+    def test_minimax_failed_refresh_preserves_last_successful_cache(self):
+        from io import BytesIO
+        from server import DashboardHandler
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = {name + "_path": Path(tmp) / (name + ".json") for name in ("requests", "results", "credentials")}
+            save_requests(paths["requests_path"], {"acc_fixture_mm": {"source": "minimax", "curl": "curl 'https://www.minimax.cn/backend/account/token_plan/remains_percent'"}})
+            cached = {"acc_fixture_mm": {"ok": True, "status": 200, "body": '{"model_remains":[]}', "updatedAt": "2026-01-01"}}
+            save_results(paths["results_path"], cached)
+            handler = DashboardHandler.__new__(DashboardHandler)
+            handler.path = "/api/refresh"
+            handler.headers = {"Content-Length": "2"}
+            handler.rfile = BytesIO(b'{}')
+            handler.send_json = lambda payload: setattr(handler, "captured", payload)
+            error_body = '{"base_resp":{"status_code":1016,"status_msg":"invalid api key"}}'
+
+            with patch.multiple(DashboardHandler, **paths), patch("server.execute_curl", return_value=(200, error_body, "")):
+                DashboardHandler.do_POST(handler)
+
+            self.assertFalse(handler.captured["acc_fixture_mm"]["ok"])
+            self.assertEqual(handler.captured["acc_fixture_mm"]["error"], "invalid api key")
+            self.assertEqual(load_results(paths["results_path"]), cached)
+
     def test_only_http_200_is_a_successful_provider_result(self):
         self.assertTrue(is_success_status(200))
         self.assertFalse(is_success_status(0))
@@ -380,6 +489,7 @@ class CurlImportTest(unittest.TestCase):
         self.assertEqual(infer_source("curl https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"), "codexCredits")
         self.assertEqual(infer_source("curl https://chatgpt.com/backend-api/wham/usage"), "codexUsage")
         self.assertEqual(infer_source("curl https://www.minimaxi.com/backend/account/token_plan/remains_percent"), "minimax")
+        self.assertEqual(infer_source("curl --url 'https://www.minimax.cn/backend/account/token_plan/remains_percent' -b '_token=REDACTED_TOKEN'"), "minimax")
         self.assertEqual(infer_source("curl https://console.volcengine.com/api/top/ark/cn-beijing/2024-01-01/GetCodingPlanUsage?"), "volcCoding")
         self.assertEqual(infer_source("curl https://console.volcengine.com/api/top/ark/cn-beijing/2024-01-01/GetAgentPlanUsageDetails?"), "volcAgent")
         self.assertEqual(infer_source("curl https://console.volcengine.com/api/top/ark/cn-beijing/2024-01-01/GetAgentPlanAFPUsage?"), "volcAgent")
@@ -891,3 +1001,150 @@ class VolcAkSkAccountCreationTest(unittest.TestCase):
 
             self.assertEqual(errors["code"], 400)
             self.assertIn("ak and sk are required", errors["msg"])
+
+
+class HiddenAccountsTest(unittest.TestCase):
+    def test_load_hidden_returns_empty_when_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(load_hidden(Path(tmp) / "hidden.json"), [])
+
+    def test_save_and_load_hidden_round_trips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "hidden.json"
+            save_hidden(path, ["acc_1", "acc_2"])
+            self.assertEqual(load_hidden(path), ["acc_1", "acc_2"])
+
+    def test_load_hidden_returns_empty_when_malformed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "hidden.json"
+            save_snapshot(path, {"hidden": "not-a-list"})
+            self.assertEqual(load_hidden(path), [])
+
+    def test_post_hidden_persists_and_deduplicates(self):
+        from server import DashboardHandler
+        from io import BytesIO
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hidden_path = Path(tmp) / "hidden.json"
+            DashboardHandler.requests_path = Path(tmp) / "requests.json"
+            DashboardHandler.snapshot_path = Path(tmp) / "snapshot.json"
+            DashboardHandler.results_path = Path(tmp) / "results.json"
+            DashboardHandler.credentials_path = Path(tmp) / "credentials.json"
+            DashboardHandler.order_path = Path(tmp) / "order.json"
+            DashboardHandler.hidden_path = hidden_path
+
+            body = _json.dumps({"hidden": ["acc_1", " acc_2 ", "acc_1", "", None]}).encode()
+            handler = DashboardHandler.__new__(DashboardHandler)
+            handler.path = "/api/hidden"
+            handler.headers = {"Content-Length": str(len(body))}
+            handler.rfile = BytesIO(body)
+            captured = {}
+            handler.send_json = lambda payload: captured.update({"payload": payload})
+            handler.wfile = BytesIO()
+
+            DashboardHandler.do_POST(handler)
+
+            self.assertEqual(captured["payload"]["ok"], True)
+            self.assertEqual(captured["payload"]["hidden"], ["acc_1", "acc_2"])
+            self.assertEqual(load_hidden(hidden_path), ["acc_1", "acc_2"])
+
+    def test_post_hidden_rejects_non_list(self):
+        from server import DashboardHandler
+        from io import BytesIO
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            DashboardHandler.requests_path = Path(tmp) / "requests.json"
+            DashboardHandler.snapshot_path = Path(tmp) / "snapshot.json"
+            DashboardHandler.results_path = Path(tmp) / "results.json"
+            DashboardHandler.credentials_path = Path(tmp) / "credentials.json"
+            DashboardHandler.order_path = Path(tmp) / "order.json"
+            DashboardHandler.hidden_path = Path(tmp) / "hidden.json"
+
+            body = _json.dumps({"hidden": "acc_1"}).encode()
+            handler = DashboardHandler.__new__(DashboardHandler)
+            handler.path = "/api/hidden"
+            handler.headers = {"Content-Length": str(len(body))}
+            handler.rfile = BytesIO(body)
+            errors = {}
+            handler.send_error = lambda code, msg=None: errors.update({"code": code, "msg": msg})
+            handler.wfile = BytesIO()
+
+            DashboardHandler.do_POST(handler)
+
+            self.assertEqual(errors["code"], 400)
+            self.assertIn("hidden must be an array", errors["msg"])
+
+    def test_delete_account_clears_order_and_hidden_entries(self):
+        from server import DashboardHandler
+        from io import BytesIO
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            req_path = Path(tmp) / "requests.json"
+            order_path = Path(tmp) / "order.json"
+            hidden_path = Path(tmp) / "hidden.json"
+            save_requests(req_path, {
+                "acc_keep": {"source": "codexUsage", "label": "", "curl": "", "updatedAt": None},
+                "acc_gone": {"source": "codexUsage", "label": "", "curl": "", "updatedAt": None},
+            })
+            save_order(order_path, ["acc_keep", "acc_gone"])
+            save_hidden(hidden_path, ["acc_gone"])
+
+            DashboardHandler.requests_path = req_path
+            DashboardHandler.snapshot_path = Path(tmp) / "snapshot.json"
+            DashboardHandler.results_path = Path(tmp) / "results.json"
+            DashboardHandler.credentials_path = Path(tmp) / "credentials.json"
+            DashboardHandler.order_path = order_path
+            DashboardHandler.hidden_path = hidden_path
+
+            body = _json.dumps({"id": "acc_gone"}).encode()
+            handler = DashboardHandler.__new__(DashboardHandler)
+            handler.path = "/api/requests"
+            handler.headers = {"Content-Length": str(len(body))}
+            handler.rfile = BytesIO(body)
+            captured = {}
+            handler.send_json = lambda payload: captured.update({"payload": payload})
+            handler.wfile = BytesIO()
+
+            DashboardHandler.do_DELETE(handler)
+
+            self.assertEqual(captured["payload"]["ok"], True)
+            self.assertEqual(list(load_requests(req_path)), ["acc_keep"])
+            self.assertEqual(load_order(order_path), ["acc_keep"])
+            self.assertEqual(load_hidden(hidden_path), [])
+
+
+class SummaryTest(unittest.TestCase):
+    def test_summary_mirrors_card_headline_and_skips_hidden_and_credits(self):
+        from server import build_summary
+        accounts = {
+            "acc_kimi": {"source": "kimi", "label": "", "curl": "curl secret"},
+            "acc_codex": {"source": "codexNewApi", "label": "main", "curl": "curl secret"},
+            "acc_credits": {"source": "codexNewApiCredits", "label": "", "curl": "curl secret"},
+            "acc_hidden": {"source": "googleAi", "label": "x", "refreshToken": "secret"},
+            "acc_empty": {"source": "zhipuCoding", "label": ""},
+        }
+        snapshot = {
+            "acc_kimi": {"limit": 100, "used": 95, "periods": [
+                {"name": "5h", "usedPercent": 10, "resetAt": 1767225600000},
+                {"name": "weekly", "usedPercent": 95, "resetAt": "2026-01-05T00:00:00Z"}],
+                "updatedAt": "2026-01-01T00:00:00+00:00"},
+            "acc_codex": {"windows": [{"name": "5h", "available": True, "usedPercent": 100, "resetAt": None}],
+                          "updatedAt": "2026-01-01T01:00:00+00:00"},
+            "acc_credits": {"windows": [], "resetCards": 3},
+            "acc_hidden": {"periods": [{"name": "5h", "usedPercent": 1}]},
+        }
+        results = {"acc_kimi": {"ok": True, "body": "raw secret"}, "acc_codex": {"ok": False}}
+        summary = build_summary(accounts, snapshot, results, ["acc_codex"], ["acc_hidden"])
+        self.assertEqual([item["id"] for item in summary["accounts"]], ["acc_codex", "acc_kimi", "acc_empty"])
+        codex, kimi, empty = summary["accounts"]
+        self.assertEqual((codex["name"], codex["usedPercent"], codex["period"], codex["level"], codex["resetCards"],
+                          codex["refreshOk"]), ("Codex · main", 100.0, "5小时额度", "bad", 3, False))
+        self.assertEqual((kimi["remainingPercent"], kimi["period"], kimi["status"], kimi["resetAt"]),
+                         (5.0, "周额度", "接近上限", "2026-01-05T00:00:00+00:00"))
+        self.assertEqual((empty["usedPercent"], empty["status"], empty["updatedAt"]), (None, "未加载", None))
+        self.assertEqual((summary["total"], summary["ok"], summary["warn"], summary["bad"]), (3, 0, 2, 1))
+        self.assertEqual(summary["updatedAt"], "2026-01-01T01:00:00+00:00")
+        self.assertNotIn("secret", json.dumps(summary))
