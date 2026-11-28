@@ -1,17 +1,22 @@
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import shlex
 import uuid
 import base64
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from http.client import HTTPException
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, quote_plus, unquote_plus, urlencode, urlparse
 from urllib.error import HTTPError, URLError
-from urllib.request import ProxyHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 
 def now_iso():
@@ -113,13 +118,20 @@ def execute_volcengine_openapi(credentials, action):
 
 
 GOOGLE_OAUTH_URL = "https://oauth2.googleapis.com/token"
-GOOGLE_UA = "antigravity-tools/1.1.5"
+# Google gates the current model catalog and quota buckets on the CLI build.
+DEFAULT_GOOGLE_UA = (
+    "antigravity-cli/1.4.6 (aidev_client; os_type=linux; arch=amd64; "
+    "cl=1000353293; auth_method=consumer)"
+)
+GOOGLE_UA = os.environ.get("GOOGLE_AI_USER_AGENT", DEFAULT_GOOGLE_UA).strip() or DEFAULT_GOOGLE_UA
+# Production first: the daily environment can omit the Gemini quota group.
 GOOGLE_BASES = [
-    "https://daily-cloudcode-pa.googleapis.com",
     "https://cloudcode-pa.googleapis.com",
+    "https://daily-cloudcode-pa.googleapis.com",
     "https://daily-cloudcode-pa.sandbox.googleapis.com",
 ]
 GOOGLE_QUOTA_ENDPOINTS = [
+    "fetchAvailableModels",
     "retrieveUserQuotaSummary",
     "retrieveUserQuota",
     "loadCodeAssist",
@@ -162,7 +174,127 @@ def _load_google_clients():
 
 
 GOOGLE_CLIENTS = _load_google_clients()
-CREDENTIAL_SOURCES = set(VOLC_ACTIONS) | {"googleAi"}
+CREDENTIAL_SOURCES = set(VOLC_ACTIONS) | {"googleAi", "claude"}
+
+CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+CLAUDE_WINDOWS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_oauth_apps", "seven_day_cowork")
+
+
+class _NoManagementRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def cliproxy_configured():
+    return bool(os.environ.get("CLIPROXYAPI_BASE_URL", "").strip()
+                and os.environ.get("CLIPROXYAPI_MANAGEMENT_KEY", "").strip())
+
+
+def _cliproxy_management(path, payload=None):
+    """Use only the operator-configured management server; never expose its response on failure."""
+    if not cliproxy_configured():
+        raise ValueError("Claude requires CLIPROXYAPI_BASE_URL and CLIPROXYAPI_MANAGEMENT_KEY on the server")
+    base = os.environ["CLIPROXYAPI_BASE_URL"].strip().rstrip("/")
+    parsed = urlparse(base)
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path):
+        raise ValueError("CLIPROXYAPI_BASE_URL must be an HTTP(S) origin without credentials or a path")
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    request = Request(base + "/v0/management/" + path, data=data,
+                      headers={"Authorization": "Bearer " + os.environ["CLIPROXYAPI_MANAGEMENT_KEY"].strip(),
+                               "Content-Type": "application/json"},
+                      method="GET" if payload is None else "POST")
+    opener = build_opener(ProxyHandler({}), _NoManagementRedirect())
+    try:
+        with opener.open(request, timeout=35) as response:
+            if response.status != 200:
+                raise ValueError("CLIProxyAPI management returned an unsuccessful HTTP status")
+            raw = response.read(2097153)
+        if len(raw) > 2097152:
+            raise ValueError("CLIProxyAPI management response is too large")
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise ValueError("CLIProxyAPI management returned an invalid response")
+        return value
+    except HTTPError as error:
+        raise ValueError(f"CLIProxyAPI management request failed (HTTP {error.code})") from None
+    except (URLError, OSError, TimeoutError):
+        raise ValueError("CLIProxyAPI management server is unreachable or timed out") from None
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise ValueError("CLIProxyAPI management returned invalid JSON") from None
+
+
+def list_claude_oauth_accounts():
+    files = _cliproxy_management("auth-files").get("files")
+    if not isinstance(files, list):
+        raise ValueError("CLIProxyAPI did not return an OAuth account list")
+    accounts = {}
+    for item in files:
+        if not isinstance(item, dict) or item.get("provider", item.get("type")) != "claude":
+            continue
+        if item.get("account_type") != "oauth":
+            continue
+        identity = item.get("id") or item.get("name")
+        if not isinstance(identity, str) or not identity or not item.get("auth_index"):
+            continue
+        # Resolve the current auth_index on every refresh; it can change after reauthentication.
+        reference = hashlib.sha256(("claude\0" + identity).encode("utf-8")).hexdigest()
+        accounts[reference] = {"authIndex": str(item["auth_index"]),
+                               "label": str(item.get("label") or item.get("email") or "Claude OAuth"),
+                               "disabled": bool(item.get("disabled"))}
+    return accounts
+
+
+def _claude_usage_valid(payload):
+    if not isinstance(payload, dict) or payload.get("error") or payload.get("type") == "error":
+        return False
+    for name in CLAUDE_WINDOWS:
+        window = payload.get(name)
+        value = window.get("utilization") if isinstance(window, dict) else None
+        if isinstance(value, bool) or value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        try:
+            if math.isfinite(float(value)) and float(value) >= 0:
+                return True
+        except (ValueError, TypeError):
+            continue
+    return False
+
+
+def execute_claude_usage(definition, accounts=None):
+    """Query through CLIProxyAPI's token substitution; OAuth secrets never enter dashboard state."""
+    try:
+        accounts = list_claude_oauth_accounts() if accounts is None else accounts
+        account = accounts.get(definition.get("claudeAccountId", ""))
+        if not account:
+            return 404, "", "Claude OAuth account is missing; reauthenticate in CLIProxyAPI and sync accounts"
+        if account["disabled"]:
+            return 403, "", "Claude OAuth account is disabled in CLIProxyAPI"
+        response = _cliproxy_management("api-call", {
+            "authIndex": account["authIndex"], "method": "GET", "url": CLAUDE_USAGE_URL,
+            "header": {"Authorization": "Bearer $TOKEN$", "anthropic-beta": "oauth-2025-04-20",
+                       "User-Agent": "claude-code/2.1.0"},
+        })
+        status = response.get("status_code")
+        if type(status) is not int or not 100 <= status <= 599:
+            return 502, "", "CLIProxyAPI returned an invalid upstream status"
+        if status != 200:
+            message = ("Claude OAuth authentication failed; reauthenticate in CLIProxyAPI" if status in {401, 403}
+                       else "Claude usage query failed")
+            return status, "", message
+        try:
+            body = response.get("body")
+            payload = json.loads(body) if isinstance(body, str) else body
+        except (ValueError, TypeError):
+            payload = None
+        if not _claude_usage_valid(payload):
+            return 502, "", "Claude returned no valid quota windows"
+        # Do not cache response headers, account metadata, spend details or unrelated fields.
+        filtered = {name: {key: payload[name][key] for key in ("utilization", "resets_at") if key in payload[name]}
+                    for name in CLAUDE_WINDOWS if isinstance(payload.get(name), dict)}
+        return 200, json.dumps(filtered, ensure_ascii=False), ""
+    except ValueError as error:
+        return 502, "", str(error)
 
 
 def _google_opener(proxy):
@@ -171,13 +303,22 @@ def _google_opener(proxy):
     return None
 
 
-def execute_google_ai(credentials):
+def execute_google_ai(credentials, timeout=35, deadline=None):
     refresh_token = credentials.get("refreshToken", "")
     proxy = credentials.get("proxy") or os.environ.get("GOOGLE_AI_PROXY", "")
     if not refresh_token:
         raise ValueError("missing google ai refresh token")
     access_token = None
     last_error = None
+
+    def request_timeout():
+        if deadline is None:
+            return timeout
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Google AI quota query timed out")
+        return min(timeout, remaining)
+
     for client_id, client_secret in GOOGLE_CLIENTS:
         data = urlencode({
             "client_id": client_id,
@@ -188,7 +329,8 @@ def execute_google_ai(credentials):
         request = Request(GOOGLE_OAUTH_URL, data=data, method="POST")
         try:
             opener = _google_opener(proxy)
-            context = opener.open(request, timeout=35) if opener else urlopen(request, timeout=35)
+            wait = request_timeout()
+            context = opener.open(request, timeout=wait) if opener else urlopen(request, timeout=wait)
             with context as response:
                 access_token = json.loads(response.read().decode("utf-8", errors="replace")).get("access_token")
             if access_token:
@@ -197,10 +339,18 @@ def execute_google_ai(credentials):
             last_error = f"HTTP {error.code}: {error.read().decode('utf-8', errors='replace')[:120]}"
         except URLError as error:
             last_error = str(error.reason)
+        except (ConnectionError, HTTPException) as error:
+            # A proxy or Google host dropping the connection should not skip the next client.
+            last_error = str(error) or type(error).__name__
     if not access_token:
         return 1, "", f"oauth refresh failed: {last_error}"
     body = b"{}"
     last_error = None
+    fallback = None
+    catalog = None
+    summary_fallback = None
+    agron_summary = None
+    quota_groups = []
 
     for endpoint in GOOGLE_QUOTA_ENDPOINTS:
         for base in GOOGLE_BASES:
@@ -212,17 +362,279 @@ def execute_google_ai(credentials):
             )
             try:
                 opener = _google_opener(proxy)
-                context = opener.open(request, timeout=35) if opener else urlopen(request, timeout=35)
+                wait = request_timeout()
+                context = opener.open(request, timeout=wait) if opener else urlopen(request, timeout=wait)
                 with context as response:
                     response_body = response.read().decode("utf-8", errors="replace")
-                    if "remainingFraction" in response_body or "remaining_fraction" in response_body:
-                        return response.status, response_body, ""
-                    last_error = f"HTTP {response.status} no quota data @ {base}/{endpoint}"
+                    try:
+                        payload = json.loads(response_body)
+                    except ValueError:
+                        payload = None
+                    value = _google_quota_value(payload)
+                    if endpoint == "fetchAvailableModels":
+                        if isinstance(value.get("models"), dict):
+                            candidate = google_ai_model_quota(value)
+                            has_agron = bool(_google_agron_models(value))
+                            if (catalog is None or has_agron or (candidate and (
+                                    fallback is None or _google_model_priority(candidate["modelId"], candidate.get("planLabel") == "Agron") < fallback[0]))):
+                                catalog = value
+                                if has_agron:
+                                    fallback = None
+                    combined = dict(value)
+                    if catalog is not None:
+                        combined["models"] = catalog["models"]
+                    quota_groups = _google_merge_quota_groups(quota_groups, value.get("groups"))
+                    if quota_groups:
+                        combined["groups"] = quota_groups
+                    packed = (response.status, json.dumps(combined), "")
+                    supports_agron = bool(_google_agron_models(combined))
+                    gemini_periods = _google_group_periods(combined)
+                    complete_gemini = {"5h", "weekly"}.issubset(gemini_periods)
+                    if supports_agron:
+                        periods = _google_group_periods(combined, agron=True)
+                        if "weekly" in periods and complete_gemini:
+                            return packed
+                        if periods:
+                            agron_summary = packed
+                    elif gemini_periods:
+                        summary_fallback = packed
+                        if endpoint != "fetchAvailableModels" and complete_gemini:
+                            return packed
+                    model = google_ai_model_quota(combined)
+                    if model:
+                        priority = _google_model_priority(model["modelId"], model.get("planLabel") == "Agron")
+                        if fallback is None or priority <= fallback[0]:
+                            fallback = (priority, packed)
+                        if endpoint not in {"fetchAvailableModels", "retrieveUserQuotaSummary"} and fallback[0][0] <= 1:
+                            return fallback[1]
+                    if endpoint == "fetchAvailableModels" and supports_agron:
+                        break
+                    last_error = f"HTTP {response.status} no preferred Google AI quota @ {base}/{endpoint}"
             except HTTPError as error:
                 last_error = f"HTTP {error.code} {error.reason} @ {base}/{endpoint}"
+                error.close()
             except URLError as error:
                 last_error = f"{error.reason} @ {base}/{endpoint}"
+            except (ConnectionError, HTTPException) as error:
+                # One dropped connection must not abort the remaining hosts and endpoints.
+                last_error = f"{error or type(error).__name__} @ {base}/{endpoint}"
+            except TimeoutError:
+                if agron_summary:
+                    return agron_summary
+                if summary_fallback and not _google_agron_models(catalog):
+                    return summary_fallback
+                if fallback:
+                    return fallback[1]
+                raise
+        if endpoint == "retrieveUserQuotaSummary":
+            if agron_summary:
+                return agron_summary
+            if not _google_agron_models(catalog) and summary_fallback:
+                return summary_fallback
+            if fallback and fallback[0][0] <= 1:
+                return fallback[1]
+    if fallback:
+        return fallback[1]
     return 1, "", f"quota endpoints failed: {last_error}"
+
+
+def _google_quota_value(payload):
+    if not isinstance(payload, dict) or payload.get("error") or payload.get("success") is False:
+        return {}
+    value = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    return {} if value.get("error") or value.get("success") is False else value
+
+
+def _google_merge_quota_groups(current, incoming):
+    """Keep real windows returned by different hosts, without inflating quota."""
+    groups = {}
+    for group in current + (incoming if isinstance(incoming, list) else []):
+        if not isinstance(group, dict) or not isinstance(group.get("displayName"), str):
+            continue
+        key = re.sub(r"[^a-z0-9]", "", group["displayName"].lower())
+        previous = groups.get(key, {})
+        buckets = {}
+        for bucket in previous.get("buckets", []) + (group.get("buckets") if isinstance(group.get("buckets"), list) else []):
+            if not isinstance(bucket, dict):
+                continue
+            bucket_key = str(bucket.get("bucketId") or bucket.get("window", "")).lower()
+            old_fraction = _google_quota_fraction(buckets.get(bucket_key, {}))
+            fraction = _google_quota_fraction(bucket)
+            if bucket_key not in buckets or (fraction is not None and (old_fraction is None or fraction <= old_fraction)):
+                buckets[bucket_key] = bucket
+        groups[key] = {**previous, **group, "buckets": list(buckets.values())}
+    return list(groups.values())
+
+
+def _google_quota_fraction(bucket):
+    fraction = bucket.get("remainingFraction")
+    if fraction is None:
+        fraction = bucket.get("remaining_fraction")
+    if isinstance(fraction, bool) or fraction is None or not isinstance(fraction, (int, float, str)):
+        return None
+    try:
+        fraction = float(fraction)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return fraction if math.isfinite(fraction) and 0 <= fraction <= 1 else None
+
+
+def _google_agron_models(payload):
+    models = _google_quota_value(payload).get("models")
+    if not isinstance(models, dict):
+        return {}
+    return {model_id: model for model_id, model in models.items()
+            if isinstance(model_id, str) and re.fullmatch(r"[A-Za-z0-9._-]+", model_id)
+            and isinstance(model, dict) and model.get("disabled") is not True
+            and model.get("available") is not False and model.get("isInternal") is not True
+            and any(marker in " ".join(str(v) for v in (model_id, model.get("displayName", ""), model.get("model", ""))).lower()
+                    for marker in ("argon", "agron"))}
+
+
+def _google_group_periods(payload, agron=False):
+    value = _google_quota_value(payload)
+    groups = value.get("groups")
+    if not isinstance(groups, list):
+        return {}
+    groups = [group for group in groups if isinstance(group, dict)]
+    if agron:
+        groups = [g for g in groups if any(m in str(g.get("displayName", "")).lower() for m in ("argon", "agron"))]
+    else:
+        groups = [g for g in groups if not any(m in str(g.get("displayName", "")).lower() for m in ("argon", "agron"))]
+    preferred = ("gemini4argon", "gemini4agron") if agron else ("geminimodels",)
+    group = next((g for name in preferred for g in groups
+                  if re.sub(r"[^a-z0-9]", "", str(g.get("displayName", "")).lower()) == name), None)
+    if group is None:
+        group = next((g for g in groups if agron or "gemini" in str(g.get("displayName", "")).lower()), {})
+    buckets = group.get("buckets")
+    if not isinstance(buckets, list):
+        return {}
+    periods = {}
+    for bucket in buckets:
+        if not isinstance(bucket, dict):
+            continue
+        name = str(bucket.get("window", "")).lower()
+        if name not in {"5h", "weekly"}:
+            continue
+        fraction = _google_quota_fraction(bucket)
+        if fraction is None:
+            continue
+        # A duplicate bucket must not inflate the account's usable quota.
+        if name not in periods or fraction * 100 < periods[name]["remainingPercent"]:
+            reset_at = bucket.get("resetTime") or bucket.get("reset_at")
+            periods[name] = {"remainingPercent": fraction * 100,
+                             "resetAt": reset_at if isinstance(reset_at, str) else None}
+    return periods
+
+
+def _google_model_priority(model_id, agron=False):
+    if agron:
+        if model_id.lower() == "gemini-4-argon":
+            return (-4, model_id)
+        if model_id.lower().startswith("gemini-4-argon-"):
+            return (-3, model_id)
+        return (-2 if model_id.lower() == "gemini-4-agron" else -1, model_id)
+    version = re.match(r"^gemini-(\d+)(?:\.(\d+))?(?:\.(\d+))?", model_id)
+    numbers = tuple(-int(part or 0) for part in version.groups()) if version else (0, 0, 0)
+    variant = 1 if model_id.endswith("-tiered") else 2 if re.search(r"-(high|medium|low)$", model_id) else 0
+    return (0 if version else 1, *numbers, variant, model_id)
+
+
+def google_ai_model_quota(payload):
+    """Choose a real Gemini model quota without assigning an unknown period."""
+    value = _google_quota_value(payload)
+    agron_models = _google_agron_models(payload)
+    buckets = value.get("buckets")
+    candidates = [(b.get("modelId") if b.get("modelId") is not None else b.get("model_id"), b)
+                  for b in buckets if isinstance(b, dict)] if isinstance(buckets, list) else []
+    models = value.get("models")
+    if isinstance(models, dict):
+        candidates.extend((model_id, model.get("quotaInfo") if model.get("quotaInfo") is not None else model.get("quota_info"))
+                          for model_id, model in models.items() if isinstance(model, dict))
+    quotas = []
+    for model_id, bucket in candidates:
+        if not isinstance(model_id, str) or not isinstance(bucket, dict):
+            continue
+        metadata = models.get(model_id) if isinstance(models, dict) else None
+        if isinstance(metadata, dict) and (metadata.get("disabled") is True
+                or metadata.get("available") is False or metadata.get("isInternal") is True):
+            continue
+        if agron_models:
+            if model_id not in agron_models:
+                continue
+        elif not re.fullmatch(r"gemini-[a-z0-9._-]+", model_id) or any(m in model_id for m in ("argon", "agron")):
+            continue
+        fraction = _google_quota_fraction(bucket)
+        if fraction is None:
+            continue
+        reset_at = bucket.get("resetTime") or bucket.get("reset_at")
+        quotas.append({"modelId": model_id, "remainingPercent": fraction * 100,
+                       "resetAt": reset_at if isinstance(reset_at, str) else None})
+        if agron_models:
+            metadata = agron_models[model_id]
+            name = " ".join(str(v) for v in (model_id, metadata.get("displayName", ""), metadata.get("model", ""))).lower()
+            quotas[-1].update(planLabel="Agron", modelName="GEMINI 4 ARGON" if "argon" in name else "GEMINI 4 AGRON")
+    return min(quotas, key=lambda q: (_google_model_priority(q["modelId"], bool(agron_models)), q["remainingPercent"])) if quotas else None
+
+
+def google_ai_quota_periods(payload):
+    """Extract explicit Gemini windows for rotation; model quotas have no period."""
+    periods = _google_group_periods(payload)
+    if "5h" not in periods:
+        raise ValueError("Google AI did not return a valid Gemini 5-hour quota")
+    return {"fiveHour": periods["5h"], "weekly": periods.get("weekly")}
+
+
+def query_agy_quotas(accounts, credentials, account_ids):
+    """Query only the requested Google accounts; never change persisted state."""
+    def query(account_id):
+        definition = accounts.get(account_id, {})
+        result = {"ok": False, "status": None, "updatedAt": None,
+                  "fiveHour": None, "weekly": None, "fallback": None}
+        if not isinstance(definition, dict) or definition.get("source") != "googleAi":
+            result["error"] = "account is not a configured Google AI account"
+            return result
+        refresh_token = definition.get("refreshToken") or credentials.get("googleAi", {}).get("refreshToken", "")
+        if not refresh_token:
+            result["error"] = "Google AI refresh token is not configured"
+            return result
+        try:
+            code, body, _ = execute_google_ai(
+                {"refreshToken": refresh_token,
+                 "proxy": definition.get("proxy") or os.environ.get("GOOGLE_AI_PROXY", "")},
+                timeout=10, deadline=time.monotonic() + 45,
+            )
+            result["status"] = code
+            if not is_success_status(code):
+                result["error"] = "Google AI quota query failed"
+                return result
+            payload = json.loads(body)
+            try:
+                result.update(google_ai_quota_periods(payload))
+            except ValueError:
+                # Accounts without the Gemini Models group only expose a per-model
+                # quota. That has no explicit 5-hour/weekly window, so it stays a
+                # non-successful query for this API, but the value is reported for
+                # callers that can use a model-level fallback.
+                model = google_ai_model_quota(payload)
+                if model is None:
+                    raise
+                result["fallback"] = {
+                    "modelId": model["modelId"],
+                    "remainingPercent": model["remainingPercent"],
+                    "resetAt": model.get("resetAt"),
+                }
+                result["error"] = "Google AI returned no explicit 5-hour window; only a per-model quota is available"
+            else:
+                result.update(ok=True, updatedAt=now_iso())
+        except (ValueError, OSError, TimeoutError, TypeError):
+            # Provider responses and exception text may contain credentials.
+            result["error"] = "Google AI quota query failed or returned invalid 5-hour data"
+        return result
+
+    with ThreadPoolExecutor(max_workers=min(5, len(account_ids))) as pool:
+        results = dict(zip(account_ids, pool.map(query, account_ids)))
+    return {"ok": any(result["ok"] for result in results.values()), "accounts": results}
 
 
 def mask_secret(secret):
@@ -252,6 +664,196 @@ def load_order(path):
 
 def save_order(path, order):
     save_snapshot(path, {"order": list(order)})
+
+
+def load_hidden(path):
+    value = load_snapshot(path)
+    if not isinstance(value, dict):
+        return []
+    hidden = value.get("hidden")
+    return [str(item) for item in hidden if isinstance(item, (str, int))] if isinstance(hidden, list) else []
+
+
+def save_hidden(path, hidden):
+    save_snapshot(path, {"hidden": list(hidden)})
+
+
+# Read-only quota summary for home dashboards (e.g. Home Assistant). It mirrors the
+# card headline logic in index.html (pct, quotaCandidates, longestPeriodInfo, status)
+# and never includes curl text, tokens or raw provider responses.
+SOURCE_NAMES = {
+    "codexUsage": "Codex", "codexCredits": "Codex", "codexNewApi": "Codex", "codexNewApiCredits": "Codex",
+    "minimax": "MiniMax", "volcCoding": "火山方舟", "volcAgent": "火山方舟", "kimi": "Kimi", "claude": "Claude",
+    "longcat": "LongCat", "qianwen": "千问AI", "zhipuCoding": "智谱AI", "googleAi": "Google AI",
+}
+PERIOD_LABELS = {
+    "5h": "5小时额度", "session": "当前窗口额度", "当前窗口": "当前窗口额度", "今日用量": "今日额度", "weekly": "周额度",
+    "7d": "7天额度", "1w": "周额度", "周额度": "周额度", "本周用量": "本周额度", "monthly": "月额度", "月额度": "月额度",
+    "本月用量": "本月额度", "time": "MCP月额度", "订阅": "订阅额度", "订阅额度": "订阅额度", "免费额度": "免费额度",
+    "付费额度": "付费额度", "当前额度": "当前额度", "其他额度": "其他额度",
+}
+
+
+def _finite(value):
+    if isinstance(value, bool) or value is None or value == "":
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _clamp_percent(value):
+    return max(0.0, min(100.0, value))
+
+
+def period_rank(name):
+    key = str(name or "").lower()
+    if key in ("5h", "session", "当前窗口", "今日用量"):
+        return 1
+    if key in ("weekly", "7d", "1w", "周额度", "本周用量") or key.endswith("周额度"):
+        return 2
+    if key in ("monthly", "月额度", "本月用量"):
+        return 3
+    if key in ("订阅", "订阅额度", "免费额度", "付费额度", "当前额度", "其他额度"):
+        return 4
+    return 0
+
+
+def period_display_name(name):
+    key = str(name if name is not None else "").strip()
+    return PERIOD_LABELS.get(key) or PERIOD_LABELS.get(key.lower()) or key
+
+
+def quota_candidates(item):
+    candidates = []
+    for period in item.get("periods") or []:
+        used = _finite(period.get("usedPercent"))
+        if used is not None and period.get("available") is not False:
+            candidates.append({"rank": period_rank(period.get("name")), "name": period.get("name"), "used": _clamp_percent(used),
+                               "resetAt": period.get("resetAt") or period.get("expireTime") or None})
+    for window in item.get("windows") or []:
+        if window.get("available") is False:
+            continue
+        interval = window.get("interval")
+        if isinstance(interval, dict) and _finite(interval.get("usedPercent")) is not None:
+            candidates.append({"rank": 1, "name": window.get("name") or "5h", "used": _clamp_percent(_finite(interval["usedPercent"])),
+                               "resetAt": interval.get("resetAt") or None})
+        weekly = window.get("weekly")
+        if isinstance(weekly, dict) and weekly.get("available") is not False and _finite(weekly.get("usedPercent")) is not None:
+            candidates.append({"rank": 2, "name": "weekly", "used": _clamp_percent(_finite(weekly["usedPercent"])),
+                               "resetAt": weekly.get("resetAt") or None})
+        if _finite(window.get("usedPercent")) is not None:
+            candidates.append({"rank": period_rank(window.get("name")), "name": window.get("name"),
+                               "used": _clamp_percent(_finite(window["usedPercent"])), "resetAt": window.get("resetAt") or None})
+    return candidates
+
+
+def longest_period_info(item):
+    candidates = quota_candidates(item)
+    if not candidates:
+        return None
+    if item.get("planLabel") == "Agron":
+        primary = next((c for c in candidates if c["name"] == item.get("primaryPeriodName")), None)
+        if primary:
+            return {"used": primary["used"], "label": period_display_name(primary["name"]), "resetAt": primary["resetAt"]}
+    rank = max(c["rank"] for c in candidates)
+    selected = [c for c in candidates if c["rank"] == rank]
+    used = max(c["used"] for c in selected)
+    source = next((c for c in selected if c["used"] == used), selected[0])
+    return {"used": used, "label": period_display_name(source["name"]), "resetAt": source["resetAt"]}
+
+
+def quota_pct(item):
+    if item.get("planLabel") == "Agron" and _finite(item.get("used")) is not None:
+        return _finite(item["used"])
+    values = [v for v in (_finite(p.get("usedPercent")) for p in (item.get("periods") or [])) if v is not None]
+    values += [v for v in (_finite(w.get("usedPercent")) for w in (item.get("windows") or [])) if v is not None]
+    if _finite(item.get("usedPercent")) is not None:
+        values.append(_finite(item["usedPercent"]))
+    if values:
+        return max(values)
+    used, limit = _finite(item.get("used")), _finite(item.get("limit"))
+    if used is not None and limit is not None and limit > 0:
+        return used / limit * 100
+    return 0.0
+
+
+def quota_status(item):
+    if not item:
+        return "未加载", "warn"
+    if item.get("limit") == 0:
+        return "已过期", "bad"
+    display = round(quota_pct(item) * 10) / 10
+    if display >= 100:
+        return "无法使用", "bad"
+    if display >= 90:
+        return "接近上限", "warn"
+    return "已同步", "ok"
+
+
+def _iso_time(value):
+    number = _finite(value)
+    if number is not None:
+        return datetime.fromtimestamp(number / 1000, timezone.utc).isoformat()
+    if isinstance(value, str) and value:
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def build_summary(accounts, snapshot, results, order, hidden):
+    state = {key: value for key, value in snapshot.items() if isinstance(value, dict)} if isinstance(snapshot, dict) else {}
+    credits_id = next((aid for aid, acc in accounts.items() if acc.get("source") == "codexNewApiCredits"), None)
+    new_api_id = next((aid for aid, acc in accounts.items() if acc.get("source") == "codexNewApi"), None)
+    if credits_id and new_api_id and credits_id in state:
+        credits, target = state[credits_id], state.get(new_api_id) or {"windows": []}
+        state[new_api_id] = {**target, "resetCards": credits.get("resetCards", target.get("resetCards")),
+                             "updatedAt": target.get("updatedAt") or credits.get("updatedAt")}
+    ordered = [aid for aid in order if aid in accounts] + [aid for aid in accounts if aid not in order]
+    hidden_ids = set(hidden)
+    items = []
+    for aid in dict.fromkeys(ordered):
+        acc = accounts[aid]
+        source = acc.get("source", "")
+        if source == "codexNewApiCredits" or aid in hidden_ids:
+            continue
+        label = str(acc.get("label") or "")
+        if source == "claude":
+            label = label[:5]
+        provider = SOURCE_NAMES.get(source, source)
+        data = state.get(aid)
+        info = longest_period_info(data) if data else None
+        text, level = quota_status(data)
+        result = results.get(aid) if isinstance(results.get(aid), dict) else {}
+        items.append({
+            "id": aid,
+            "name": f"{provider} · {label}" if label else provider,
+            "provider": provider,
+            "source": source,
+            "usedPercent": round(info["used"], 2) if info else None,
+            "remainingPercent": round(100 - info["used"], 2) if info else None,
+            "period": info["label"] if info else None,
+            "resetAt": _iso_time(info["resetAt"]) if info else None,
+            "resetCards": data.get("resetCards") if data else None,
+            "status": text,
+            "level": level,
+            "refreshOk": result.get("ok") if "ok" in result else None,
+            "updatedAt": _iso_time((data or {}).get("updatedAt")),
+        })
+    levels = [item["level"] for item in items]
+    times = [item["updatedAt"] for item in items if item["updatedAt"]]
+    return {
+        "total": len(items),
+        "ok": levels.count("ok"),
+        "warn": levels.count("warn"),
+        "bad": levels.count("bad"),
+        "updatedAt": max(times) if times else None,
+        "accounts": items,
+    }
 
 
 def is_success_status(status):
@@ -287,6 +889,19 @@ def provider_response_ok(source, code, body):
     """Treat HTTP 200 business-error responses as failed provider calls."""
     if not is_success_status(code):
         return False
+    if source == "claude":
+        try:
+            return _claude_usage_valid(json.loads(body))
+        except (TypeError, ValueError):
+            return False
+    if source == "googleAi":
+        try:
+            payload = json.loads(body)
+            if _google_agron_models(payload):
+                return bool(_google_group_periods(payload, agron=True) or google_ai_model_quota(payload))
+            return bool(_google_group_periods(payload) or google_ai_model_quota(payload))
+        except (TypeError, ValueError):
+            return False
     if source not in {NEWAPI_CODEX_USAGE_PATH, NEWAPI_CODEX_CREDITS_PATH, "qianwen", "zhipuCoding", "minimax"}:
         return True
     try:
@@ -308,12 +923,18 @@ def provider_response_ok(source, code, body):
 
 
 def provider_response_error(source, body):
-    if source not in {"qianwen", "zhipuCoding", "minimax"}:
+    if source == "googleAi":
+        return "Google AI did not return usable Gemini quota data"
+    if source not in {NEWAPI_CODEX_USAGE_PATH, NEWAPI_CODEX_CREDITS_PATH, "qianwen", "zhipuCoding", "minimax"}:
         return ""
     try:
         payload = json.loads(body)
     except (TypeError, ValueError):
         return ""
+    if not isinstance(payload, dict):
+        return ""
+    if source in {NEWAPI_CODEX_USAGE_PATH, NEWAPI_CODEX_CREDITS_PATH}:
+        return str(payload.get("message") or "").strip()[:200]
     if source == "zhipuCoding":
         return str(payload.get("message") or payload.get("msg") or payload.get("error") or "").strip()
     if source == "minimax":
@@ -327,9 +948,11 @@ def provider_response_error(source, body):
     return str(data.get("errorMsg") or data.get("errorCode") or "").strip()
 
 
+MINIMAX_HOSTS = {"www.minimaxi.com", "www.minimax.cn"}
+
 ALLOWED_HOSTS = {
     "chatgpt.com",
-    "www.minimaxi.com",
+    *MINIMAX_HOSTS,
     "console.volcengine.com",
     "www.kimi.com",
     "auth.kimi.com",
@@ -440,7 +1063,7 @@ def infer_source(command):
         return "qianwen"
     if parsed.hostname == "www.bigmodel.cn" and path.rstrip("/") == "/api/monitor/usage/quota/limit":
         return "zhipuCoding"
-    if parsed.hostname == "www.minimaxi.com":
+    if parsed.hostname in MINIMAX_HOSTS:
         return "minimax"
     if parsed.hostname == "console.volcengine.com" and path.endswith("GetCodingPlanUsage"):
         return "volcCoding"
@@ -744,7 +1367,7 @@ def refresh_kimi_access_token(definition):
     return status, updated, ""
 
 
-def merge_verification_curl(existing_curl, verification_curl, ignored_headers, required_prefixes, source_name):
+def merge_verification_curl(existing_curl, verification_curl, ignored_headers, required_prefixes, source_name, equivalent_hosts=()):
     """Merge verification headers from a new cURL into an existing one.
 
     Args:
@@ -753,6 +1376,7 @@ def merge_verification_curl(existing_curl, verification_curl, ignored_headers, r
         ignored_headers: Set of header names to skip (e.g. connection, content-length).
         required_prefixes: Tuple of header name prefixes that must be present (e.g. ("authorization", "cookie", "x-msh-")).
         source_name: Human-readable source name for error messages.
+        equivalent_hosts: Provider aliases accepted for the same endpoint; the saved URL stays unchanged.
     """
     existing_url, existing_args = parse_curl(existing_curl)
     verification_url, verification_args = parse_curl(verification_curl)
@@ -760,9 +1384,13 @@ def merge_verification_curl(existing_curl, verification_curl, ignored_headers, r
         raise ValueError(f"both requests must target the same {source_name} endpoint")
     existing_endpoint = urlparse(existing_url)
     verification_endpoint = urlparse(verification_url)
-    if (existing_endpoint.scheme, existing_endpoint.hostname, existing_endpoint.port, existing_endpoint.path) != (
+    existing_host = existing_endpoint.hostname
+    verification_host = verification_endpoint.hostname
+    if existing_host in equivalent_hosts and verification_host in equivalent_hosts:
+        verification_host = existing_host
+    if (existing_endpoint.scheme, existing_host, existing_endpoint.port, existing_endpoint.path) != (
         verification_endpoint.scheme,
-        verification_endpoint.hostname,
+        verification_host,
         verification_endpoint.port,
         verification_endpoint.path,
     ):
@@ -839,7 +1467,88 @@ def merge_minimax_verification_curl(existing_curl, verification_curl):
         {"connection", "content-length", "host"},
         ("cookie", "authorization", "x-"),
         "MiniMax",
+        equivalent_hosts=MINIMAX_HOSTS,
     )
+
+
+def merge_qianwen_verification_curl(existing_curl, verification_curl):
+    """Renew browser session headers and the form's sec_token, keeping query parameters and business data."""
+    existing_url, existing_args = parse_curl(existing_curl)
+    verification_url, verification_args = parse_curl(verification_curl)
+    if any(infer_source(command) != "qianwen" for command in (existing_curl, verification_curl)):
+        raise ValueError("both requests must target the Qianwen usage endpoint")
+    existing_route = parse_qs(urlparse(existing_url).query, keep_blank_values=True)
+    verification_route = parse_qs(urlparse(verification_url).query, keep_blank_values=True)
+    for key in ("product", "action", "api"):
+        if (len(existing_route.get(key, [])) != 1
+                or existing_route[key] != verification_route.get(key)):
+            raise ValueError("new Qianwen request must target the existing usage API")
+    if not existing_route["api"][0].endswith("/usage"):
+        raise ValueError("Qianwen verification updates require a usage API request")
+    verification_request, _ = build_http_request(verification_args)
+    if not verification_request.get_header("Cookie", "").strip():
+        raise ValueError("new Qianwen request must include the complete login Cookie")
+
+    def form_body(args):
+        bodies = []
+        index = 1
+        while index < len(args) - 1:
+            option = args[index]
+            if option in {"-G", "--get"}:
+                raise ValueError("Qianwen verification updates require a form POST request")
+            if option in {"-d", "--data", "--data-raw", "--data-binary"}:
+                bodies.append(args[index + 1])
+            index += 2 if option in ALLOWED_OPTIONS_WITH_VALUE else 1
+        if len(bodies) > 1:
+            raise ValueError("Qianwen request must contain a single form body")
+        return bodies[0] if bodies else ""
+
+    existing_body = form_body(existing_args)
+    verification_body = form_body(verification_args)
+    existing_form = parse_qs(existing_body, keep_blank_values=True)
+    verification_form = parse_qs(verification_body, keep_blank_values=True)
+    tokens = verification_form.get("sec_token", [])
+    if "sec_token" in existing_form or tokens:
+        if len(tokens) != 1 or not tokens[0].strip():
+            raise ValueError("new Qianwen request must include a fresh sec_token; copy the complete usage cURL")
+        existing_request, _ = build_http_request(existing_args)
+        for request in (existing_request, verification_request):
+            if (not request.data or request.get_method() != "POST"
+                    or request.get_header("Content-type", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded"):
+                raise ValueError("Qianwen sec_token updates require a URL-encoded form body")
+        if len(existing_form.get("sec_token", [])) > 1:
+            raise ValueError("saved Qianwen request contains duplicate sec_token fields")
+
+    ignored_headers = {"connection", "content-length", "host", "content-type"}
+    merged = merge_verification_curl(
+        existing_curl, verification_curl, ignored_headers, ("cookie",), "Qianwen",
+    )
+    _, merged_args = parse_curl(merged)
+    updated = [merged_args[0]]
+    index = 1
+    while index < len(merged_args) - 1:
+        option = merged_args[index]
+        if option in {"-H", "--header"} and _normalize_curl_header_name(merged_args[index + 1]) in {"connection", "content-length", "host"}:
+            index += 2
+            continue
+        if option in {"-d", "--data", "--data-raw", "--data-binary"} and tokens:
+            parts = existing_body.split("&")
+            parts = [part.split("=", 1)[0] + "=" + quote_plus(tokens[0])
+                     if unquote_plus(part.split("=", 1)[0]) == "sec_token" else part
+                     for part in parts]
+            if "sec_token" not in existing_form:
+                parts.append("sec_token=" + quote_plus(tokens[0]))
+            updated.extend([option, "&".join(parts)])
+            index += 2
+            continue
+        if option in ALLOWED_OPTIONS_WITH_VALUE:
+            updated.extend([option, merged_args[index + 1]])
+            index += 2
+            continue
+        updated.append(option)
+        index += 1
+    updated.append(existing_url)
+    return " ".join(shlex.quote(arg) for arg in updated)
 
 
 def load_requests(path):
@@ -934,12 +1643,81 @@ def execute_curl(command):
         return 1, "", str(error.reason)
 
 
+REFRESH_WORKERS = 8
+REFRESH_STATE_LOCK = threading.Lock()
+
+
+class ClaudeCatalog:
+    """Resolve the CLIProxyAPI Claude catalog at most once per refresh request."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._loaded = False
+        self._catalog = None
+        self._error = ""
+
+    def get(self):
+        with self._lock:
+            if not self._loaded:
+                try:
+                    self._catalog = list_claude_oauth_accounts()
+                except ValueError as error:
+                    self._error = str(error)
+                self._loaded = True
+            return self._catalog, self._error
+
+
+def refresh_account(definition, credentials, claude_catalog):
+    """Query one saved account; return its result and any rotated definition to persist."""
+    source = definition.get("source", "")
+    refreshed_definition = None
+    try:
+        if source in VOLC_ACTIONS:
+            ak = definition.get("ak") or credentials.get("volc", {}).get("accessKeyId", "")
+            sk = definition.get("sk") or credentials.get("volc", {}).get("secretAccessKey", "")
+            if ak and sk:
+                code, stdout, stderr = execute_volcengine_openapi({"accessKeyId": ak, "secretAccessKey": sk}, VOLC_ACTIONS[source])
+            else:
+                code, stdout, stderr = execute_curl(definition.get("curl", ""))
+        elif source == "claude":
+            catalog, catalog_error = claude_catalog.get()
+            if catalog_error:
+                code, stdout, stderr = 502, "", catalog_error
+            else:
+                code, stdout, stderr = execute_claude_usage(definition, catalog)
+        elif source == "googleAi":
+            refresh_token = definition.get("refreshToken") or credentials.get("googleAi", {}).get("refreshToken", "")
+            proxy = definition.get("proxy") or os.environ.get("GOOGLE_AI_PROXY", "")
+            if refresh_token:
+                code, stdout, stderr = execute_google_ai({"refreshToken": refresh_token, "proxy": proxy})
+            else:
+                code, stdout, stderr = execute_curl(definition.get("curl", ""))
+        elif source == "kimi" and definition.get("kimiRefreshToken"):
+            code, refreshed_definition, stderr = refresh_kimi_access_token(definition)
+            if refreshed_definition:
+                code, stdout, stderr = execute_curl(refreshed_definition.get("curl", ""))
+            else:
+                stdout = ""
+                if code == 200:
+                    code = 502
+        else:
+            code, stdout, stderr = execute_curl(definition.get("curl", ""))
+        provider_ok = provider_response_ok(source, code, stdout)
+        if not provider_ok and is_success_status(code):
+            stderr = stderr or provider_response_error(source, stdout) or "provider returned an unsuccessful business response"
+        updated_at = now_iso() if provider_ok else None
+        return {"ok": provider_ok, "status": code, "body": stdout, "error": stderr, "updatedAt": updated_at}, refreshed_definition
+    except (ValueError, OSError, TimeoutError) as error:
+        return {"ok": False, "status": None, "body": "", "error": str(error)}, refreshed_definition
+
+
 class DashboardHandler(SimpleHTTPRequestHandler):
     snapshot_path = Path(os.environ.get("SNAPSHOT_PATH", "/data/snapshot.json"))
     requests_path = Path(os.environ.get("REQUESTS_PATH", "/data/requests.json"))
     results_path = Path(os.environ.get("RESULTS_PATH", "/data/results.json"))
     credentials_path = Path(os.environ.get("CREDENTIALS_PATH", "/data/credentials.json"))
     order_path = Path(os.environ.get("ORDER_PATH", "/data/order.json"))
+    hidden_path = Path(os.environ.get("HIDDEN_PATH", "/data/hidden.json"))
 
     def do_GET(self):
         if self.path == "/api/snapshot":
@@ -968,8 +1746,16 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         if self.path == "/api/results":
             self.send_json(load_results(self.results_path))
             return
+        if self.path == "/api/summary":
+            self.send_json(build_summary(load_requests(self.requests_path), load_snapshot(self.snapshot_path),
+                                         load_results(self.results_path), load_order(self.order_path),
+                                         load_hidden(self.hidden_path)))
+            return
         if self.path == "/api/order":
             self.send_json({"order": load_order(self.order_path)})
+            return
+        if self.path == "/api/hidden":
+            self.send_json({"hidden": load_hidden(self.hidden_path)})
             return
         if self.path == "/api/credentials":
             creds = load_credentials(self.credentials_path)
@@ -993,7 +1779,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self):
-        if self.path not in {"/api/snapshot", "/api/requests", "/api/refresh", "/api/credentials", "/api/order"}:
+        if self.path not in {"/api/snapshot", "/api/requests", "/api/refresh", "/api/credentials", "/api/order", "/api/hidden", "/api/agy/quotas", "/api/claude/accounts"}:
             self.send_error(404)
             return
         try:
@@ -1003,6 +1789,39 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError("snapshot must be an object")
+            if self.path == "/api/claude/accounts":
+                oauth_accounts = list_claude_oauth_accounts()
+                requests = load_requests(self.requests_path)
+                existing = {item.get("claudeAccountId"): aid for aid, item in requests.items()
+                            if item.get("source") == "claude"}
+                account_ids = []
+                added = 0
+                for reference, account in oauth_accounts.items():
+                    if account["disabled"]:
+                        continue
+                    account_id = existing.get(reference)
+                    if not account_id:
+                        account_id = f"acc_{uuid.uuid4().hex[:12]}"
+                        requests[account_id] = {"source": "claude", "label": account["label"], "curl": "",
+                                                "claudeAccountId": reference, "updatedAt": now_iso()}
+                        added += 1
+                    account_ids.append(account_id)
+                if added:
+                    save_requests(self.requests_path, requests)
+                self.send_json({"ok": True, "accountIds": account_ids, "added": added})
+                return
+            if self.path == "/api/agy/quotas":
+                account_ids = payload.get("accountIds")
+                if (not isinstance(account_ids, list) or not 1 <= len(account_ids) <= 20
+                        or any(not isinstance(aid, str) or not aid.strip() for aid in account_ids)):
+                    raise ValueError("accountIds must contain 1 to 20 non-empty account IDs")
+                account_ids = list(dict.fromkeys(account_ids))
+                # Avoid load_requests' legacy migration: this API is read-only.
+                accounts = load_snapshot(self.requests_path)
+                if not isinstance(accounts, dict):
+                    accounts = {}
+                self.send_json(query_agy_quotas(accounts, load_credentials(self.credentials_path), account_ids))
+                return
             if self.path == "/api/snapshot":
                 save_snapshot(self.snapshot_path, payload)
                 self.send_json({"ok": True})
@@ -1084,6 +1903,21 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     save_requests(self.requests_path, requests)
                     self.send_json({"ok": True, "id": account_id, "source": "minimax", "updatedAt": updated["updatedAt"]})
                     return
+                if "qianwenVerificationCurl" in payload:
+                    if not account_id:
+                        raise ValueError("id is required for Qianwen verification updates")
+                    if existing.get("source") != "qianwen":
+                        raise ValueError("account is not a Qianwen account")
+                    verification_curl = str(payload.get("qianwenVerificationCurl", "")).strip()
+                    if not verification_curl:
+                        raise ValueError("qianwenVerificationCurl is required")
+                    updated = dict(existing)
+                    updated["curl"] = merge_qianwen_verification_curl(existing.get("curl", ""), verification_curl)
+                    updated["updatedAt"] = now_iso()
+                    requests[account_id] = updated
+                    save_requests(self.requests_path, requests)
+                    self.send_json({"ok": True, "id": account_id, "source": "qianwen", "updatedAt": updated["updatedAt"]})
+                    return
                 if not curl and existing:
                     curl = existing.get("curl", "")
                 if curl:
@@ -1092,6 +1926,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         account_id = find_matching_newapi_account(curl, requests) or ""
                 elif explicit_source in CREDENTIAL_SOURCES and not existing:
                     source = explicit_source
+                    if source == "claude":
+                        raise ValueError("use /api/claude/accounts to sync Claude OAuth accounts")
                     if source in VOLC_ACTIONS and not (ak and sk_input):
                         raise ValueError("ak and sk are required for volcengine accounts")
                     if source == "googleAi" and not refresh_token:
@@ -1110,6 +1946,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 if source == "googleAi":
                     definition["refreshToken"] = refresh_token or existing.get("refreshToken", "")
                     definition["proxy"] = proxy_input or existing.get("proxy", "")
+                if source == "claude":
+                    definition["claudeAccountId"] = existing.get("claudeAccountId", "")
                 if source == "kimi" and existing.get("source") == "kimi":
                     definition["kimiRefreshToken"] = existing.get("kimiRefreshToken", "")
                     definition["kimiRefreshHeaders"] = existing.get("kimiRefreshHeaders", {})
@@ -1137,57 +1975,41 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 save_order(self.order_path, cleaned)
                 self.send_json({"ok": True, "order": cleaned})
                 return
-            results = {}
-            cached_results = load_results(self.results_path)
+            if self.path == "/api/hidden":
+                hidden = payload.get("hidden")
+                if not isinstance(hidden, list):
+                    raise ValueError("hidden must be an array")
+                cleaned = []
+                for item in hidden:
+                    value = str(item).strip()
+                    if isinstance(item, (str, int)) and value and value not in cleaned:
+                        cleaned.append(value)
+                save_hidden(self.hidden_path, cleaned)
+                self.send_json({"ok": True, "hidden": cleaned})
+                return
             credentials = load_credentials(self.credentials_path)
             accounts = load_requests(self.requests_path)
-            requests_changed = False
-            for account_id, definition in accounts.items():
-                source = definition.get("source", "")
-                if should_skip_source(source, accounts):
-                    continue
-                try:
-                    if source in VOLC_ACTIONS:
-                        ak = definition.get("ak") or credentials.get("volc", {}).get("accessKeyId", "")
-                        sk = definition.get("sk") or credentials.get("volc", {}).get("secretAccessKey", "")
-                        if ak and sk:
-                            code, stdout, stderr = execute_volcengine_openapi({"accessKeyId": ak, "secretAccessKey": sk}, VOLC_ACTIONS[source])
-                        else:
-                            code, stdout, stderr = execute_curl(definition.get("curl", ""))
-                    elif source == "googleAi":
-                        refresh_token = definition.get("refreshToken") or credentials.get("googleAi", {}).get("refreshToken", "")
-                        proxy = definition.get("proxy") or os.environ.get("GOOGLE_AI_PROXY", "")
-                        if refresh_token:
-                            code, stdout, stderr = execute_google_ai({"refreshToken": refresh_token, "proxy": proxy})
-                        else:
-                            code, stdout, stderr = execute_curl(definition.get("curl", ""))
-                    elif source == "kimi" and definition.get("kimiRefreshToken"):
-                        code, refreshed_definition, stderr = refresh_kimi_access_token(definition)
-                        if refreshed_definition:
-                            accounts[account_id] = refreshed_definition
-                            requests_changed = True
-                            definition = refreshed_definition
-                            code, stdout, curl_error = execute_curl(definition.get("curl", ""))
-                            stderr = curl_error
-                        else:
-                            stdout = ""
-                            if code == 200:
-                                code = 502
-                    else:
-                        code, stdout, stderr = execute_curl(definition.get("curl", ""))
-                    provider_ok = provider_response_ok(source, code, stdout)
-                    if not provider_ok and is_success_status(code):
-                        stderr = stderr or provider_response_error(source, stdout) or "provider returned an unsuccessful business response"
-                    updated_at = now_iso() if provider_ok else None
-                    result = {"ok": provider_ok, "status": code, "body": stdout, "error": stderr, "updatedAt": updated_at}
-                    results[account_id] = result
-                    if provider_ok:
-                        cached_results[account_id] = result
-                except (ValueError, OSError, TimeoutError) as error:
-                    results[account_id] = {"ok": False, "status": None, "body": "", "error": str(error)}
-            if requests_changed:
-                save_requests(self.requests_path, accounts)
-            save_results(self.results_path, cached_results)
+            account_ids = payload.get("accountIds")
+            if "accountIds" in payload:
+                if (not isinstance(account_ids, list) or not 1 <= len(account_ids) <= 20
+                        or any(not isinstance(aid, str) or aid not in accounts for aid in account_ids)):
+                    raise ValueError("accountIds must contain 1 to 20 saved account IDs")
+            targets = [(account_id, definition) for account_id, definition in accounts.items()
+                       if (account_ids is None or account_id in account_ids)
+                       and not should_skip_source(definition.get("source", ""), accounts)]
+            claude_catalog = ClaudeCatalog()
+
+            def run(target):
+                account_id, definition = target
+                result, refreshed_definition = refresh_account(definition, credentials, claude_catalog)
+                self.persist_refresh(account_id, result, refreshed_definition)
+                return account_id, result
+
+            if payload.get("stream") is True:
+                self.stream_refresh(run, targets)
+                return
+            with ThreadPoolExecutor(max_workers=max(1, min(REFRESH_WORKERS, len(targets)))) as pool:
+                results = dict(pool.map(run, targets))
             self.send_json(results)
         except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as error:
             self.send_error(400, str(error))
@@ -1210,9 +2032,51 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             results = load_results(self.results_path)
             results.pop(account_id, None)
             save_results(self.results_path, results)
+            order = [item for item in load_order(self.order_path) if item != account_id]
+            save_order(self.order_path, order)
+            hidden = [item for item in load_hidden(self.hidden_path) if item != account_id]
+            save_hidden(self.hidden_path, hidden)
             self.send_json({"ok": True, "id": account_id})
         except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as error:
             self.send_error(400, str(error))
+
+    def persist_refresh(self, account_id, result, refreshed_definition):
+        """Persist one finished account; reload under the lock so concurrent refreshes merge."""
+        if not refreshed_definition and not result["ok"]:
+            return
+        with REFRESH_STATE_LOCK:
+            if refreshed_definition:
+                accounts = load_requests(self.requests_path)
+                if account_id in accounts:
+                    accounts[account_id] = refreshed_definition
+                    save_requests(self.requests_path, accounts)
+            if result["ok"]:
+                cached_results = load_results(self.results_path)
+                cached_results[account_id] = result
+                save_results(self.results_path, cached_results)
+
+    def stream_refresh(self, run, targets):
+        """Send each account result as one NDJSON line as soon as it finishes."""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        connected = True
+        with ThreadPoolExecutor(max_workers=max(1, min(REFRESH_WORKERS, len(targets)))) as pool:
+            for future in as_completed([pool.submit(run, target) for target in targets]):
+                account_id, result = future.result()
+                if not connected:
+                    continue
+                line = json.dumps({"id": account_id, **result}, ensure_ascii=False) + "\n"
+                try:
+                    self.wfile.write(line.encode("utf-8"))
+                    self.wfile.flush()
+                except OSError:
+                    # The browser left; keep persisting the remaining results.
+                    connected = False
 
     def send_json(self, payload):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")

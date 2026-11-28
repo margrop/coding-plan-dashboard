@@ -1,0 +1,8 @@
+{
+  "dashboardUrl": "http://localhost:8080",
+  "timeoutSeconds": 65,
+  "accountIds": {
+    "alpha": "acc_alpha",
+    "beta": "acc_beta"
+  }
+}

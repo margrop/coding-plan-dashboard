@@ -6,6 +6,9 @@ services:
     environment:
       PORT: "8080"
       APP_REVISION: "2026-07-14-codex-agentplan-fix"
+      GOOGLE_AI_USER_AGENT: "${GOOGLE_AI_USER_AGENT:-}"
+      CLIPROXYAPI_BASE_URL: "${CLIPROXYAPI_BASE_URL:-}"
+      CLIPROXYAPI_MANAGEMENT_KEY: "${CLIPROXYAPI_MANAGEMENT_KEY:-}"
     command: ["python", "/srv/server.py"]
     volumes:
       - /docker/coding_plan_quota_dashboard/index.html:/srv/index.html:ro
