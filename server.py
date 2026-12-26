@@ -124,10 +124,11 @@ DEFAULT_GOOGLE_UA = (
     "cl=1000353293; auth_method=consumer)"
 )
 GOOGLE_UA = os.environ.get("GOOGLE_AI_USER_AGENT", DEFAULT_GOOGLE_UA).strip() or DEFAULT_GOOGLE_UA
-# Production first: the daily environment can omit the Gemini quota group.
+# Daily first: agy CLI consumes and reports quota on daily-cloudcode-pa;
+# fall back to production/sandbox if daily omits the Gemini quota group.
 GOOGLE_BASES = [
-    "https://cloudcode-pa.googleapis.com",
     "https://daily-cloudcode-pa.googleapis.com",
+    "https://cloudcode-pa.googleapis.com",
     "https://daily-cloudcode-pa.sandbox.googleapis.com",
 ]
 GOOGLE_QUOTA_ENDPOINTS = [
@@ -303,21 +304,56 @@ def _google_opener(proxy):
     return None
 
 
-def execute_google_ai(credentials, timeout=35, deadline=None):
+class _GoogleDeadlineExceeded(TimeoutError):
+    pass
+
+
+class _GoogleTransportError(Exception):
+    pass
+
+
+def execute_google_ai(credentials, timeout=12, deadline=None, attempts=3):
     refresh_token = credentials.get("refreshToken", "")
     proxy = credentials.get("proxy") or os.environ.get("GOOGLE_AI_PROXY", "")
     if not refresh_token:
         raise ValueError("missing google ai refresh token")
     access_token = None
     last_error = None
+    max_attempts = max(1, int(attempts))
 
     def request_timeout():
         if deadline is None:
             return timeout
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError("Google AI quota query timed out")
+            raise _GoogleDeadlineExceeded("Google AI quota query timed out")
         return min(timeout, remaining)
+
+    def open_with_retry(make_request, tries=max_attempts):
+        transport_error = None
+        for _ in range(max(1, tries)):
+            # Build a fresh Request each attempt: urllib's ProxyHandler mutates Request.type in place.
+            request = make_request()
+            opener = _google_opener(proxy)
+            wait = request_timeout()
+            try:
+                context = opener.open(request, timeout=wait) if opener else urlopen(request, timeout=wait)
+                with context as response:
+                    return response.status, response.read().decode("utf-8", errors="replace")
+            except _GoogleDeadlineExceeded:
+                raise
+            except HTTPError as error:
+                if error.code in {502, 503, 504}:
+                    transport_error = f"HTTP {error.code} {error.reason}"
+                    error.close()
+                    continue
+                raise
+            except URLError as error:
+                transport_error = str(error.reason)
+            except (TimeoutError, ConnectionError, HTTPException) as error:
+                # A proxy or Google host stalling or dropping the connection should be retried.
+                transport_error = str(error) or type(error).__name__
+        raise _GoogleTransportError(transport_error or "request failed")
 
     for client_id, client_secret in GOOGLE_CLIENTS:
         data = urlencode({
@@ -326,25 +362,21 @@ def execute_google_ai(credentials, timeout=35, deadline=None):
             "refresh_token": refresh_token,
             "grant_type": "refresh_token",
         }).encode("utf-8")
-        request = Request(GOOGLE_OAUTH_URL, data=data, method="POST")
         try:
-            opener = _google_opener(proxy)
-            wait = request_timeout()
-            context = opener.open(request, timeout=wait) if opener else urlopen(request, timeout=wait)
-            with context as response:
-                access_token = json.loads(response.read().decode("utf-8", errors="replace")).get("access_token")
+            _, response_body = open_with_retry(lambda data=data: Request(GOOGLE_OAUTH_URL, data=data, method="POST"))
+            access_token = json.loads(response_body).get("access_token")
             if access_token:
                 break
+        except _GoogleDeadlineExceeded:
+            raise
         except HTTPError as error:
             last_error = f"HTTP {error.code}: {error.read().decode('utf-8', errors='replace')[:120]}"
-        except URLError as error:
-            last_error = str(error.reason)
-        except (ConnectionError, HTTPException) as error:
-            # A proxy or Google host dropping the connection should not skip the next client.
-            last_error = str(error) or type(error).__name__
+        except _GoogleTransportError as error:
+            last_error = str(error)
     if not access_token:
         return 1, "", f"oauth refresh failed: {last_error}"
     body = b"{}"
+    project_resolved = False
     last_error = None
     fallback = None
     catalog = None
@@ -352,73 +384,105 @@ def execute_google_ai(credentials, timeout=35, deadline=None):
     agron_summary = None
     quota_groups = []
 
+    def resolve_project(base, headers):
+        nonlocal body, project_resolved
+        project_resolved = True
+        lca_url = f"{base}/v1internal:loadCodeAssist"
+        lca_body = json.dumps({"metadata": {"ideType": "ANTIGRAVITY"}}).encode("utf-8")
+        try:
+            lca_status, lca_text = open_with_retry(
+                lambda: Request(lca_url, data=lca_body, method="POST", headers=dict(headers)),
+                tries=1,
+            )
+            if lca_status != 200:
+                return False
+            lca_payload = json.loads(lca_text)
+        except HTTPError as lca_error:
+            lca_error.close()
+            return False
+        except (_GoogleTransportError, ValueError):
+            return False
+        project = lca_payload.get("cloudaicompanionProject") if isinstance(lca_payload, dict) else None
+        if not isinstance(project, str) or not project.strip():
+            return False
+        body = json.dumps({"project": project.strip()}).encode("utf-8")
+        return True
+
     for endpoint in GOOGLE_QUOTA_ENDPOINTS:
         for base in GOOGLE_BASES:
-            request = Request(
-                f"{base}/v1internal:{endpoint}",
-                data=body,
-                method="POST",
-                headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json", "User-Agent": GOOGLE_UA},
-            )
+            url = f"{base}/v1internal:{endpoint}"
+            headers = {"Authorization": f"Bearer {access_token}", "Content-Type": "application/json", "User-Agent": GOOGLE_UA}
+            tries = 1 if (endpoint == "fetchAvailableModels" and catalog is not None) else max_attempts
             try:
-                opener = _google_opener(proxy)
-                wait = request_timeout()
-                context = opener.open(request, timeout=wait) if opener else urlopen(request, timeout=wait)
-                with context as response:
-                    response_body = response.read().decode("utf-8", errors="replace")
-                    try:
-                        payload = json.loads(response_body)
-                    except ValueError:
-                        payload = None
-                    value = _google_quota_value(payload)
-                    if endpoint == "fetchAvailableModels":
-                        if isinstance(value.get("models"), dict):
-                            candidate = google_ai_model_quota(value)
-                            has_agron = bool(_google_agron_models(value))
-                            if (catalog is None or has_agron or (candidate and (
-                                    fallback is None or _google_model_priority(candidate["modelId"], candidate.get("planLabel") == "Agron") < fallback[0]))):
-                                catalog = value
-                                if has_agron:
-                                    fallback = None
-                    combined = dict(value)
-                    if catalog is not None:
-                        combined["models"] = catalog["models"]
-                    quota_groups = _google_merge_quota_groups(quota_groups, value.get("groups"))
-                    if quota_groups:
-                        combined["groups"] = quota_groups
-                    packed = (response.status, json.dumps(combined), "")
-                    supports_agron = bool(_google_agron_models(combined))
-                    gemini_periods = _google_group_periods(combined)
-                    complete_gemini = {"5h", "weekly"}.issubset(gemini_periods)
-                    if supports_agron:
-                        periods = _google_group_periods(combined, agron=True)
-                        if "weekly" in periods and complete_gemini:
-                            return packed
-                        if periods:
-                            agron_summary = packed
-                    elif gemini_periods:
-                        summary_fallback = packed
-                        if endpoint != "fetchAvailableModels" and complete_gemini:
-                            return packed
-                    model = google_ai_model_quota(combined)
-                    if model:
-                        priority = _google_model_priority(model["modelId"], model.get("planLabel") == "Agron")
-                        if fallback is None or priority <= fallback[0]:
-                            fallback = (priority, packed)
-                        if endpoint not in {"fetchAvailableModels", "retrieveUserQuotaSummary"} and fallback[0][0] <= 1:
-                            return fallback[1]
-                    if endpoint == "fetchAvailableModels" and supports_agron:
-                        break
-                    last_error = f"HTTP {response.status} no preferred Google AI quota @ {base}/{endpoint}"
+                try:
+                    status, response_body = open_with_retry(
+                        lambda url=url, headers=headers, body=body: Request(url, data=body, method="POST", headers=dict(headers)),
+                        tries=tries,
+                    )
+                except HTTPError as error:
+                    if (error.code in {400, 403}
+                            and endpoint in {"retrieveUserQuotaSummary", "retrieveUserQuota"}
+                            and not project_resolved):
+                        error.close()
+                        if resolve_project(base, headers):
+                            status, response_body = open_with_retry(
+                                lambda url=url, headers=headers, body=body: Request(url, data=body, method="POST", headers=dict(headers)),
+                                tries=tries,
+                            )
+                        else:
+                            raise
+                    else:
+                        raise
+                try:
+                    payload = json.loads(response_body)
+                except ValueError:
+                    payload = None
+                value = _google_quota_value(payload)
+                if endpoint == "fetchAvailableModels":
+                    if isinstance(value.get("models"), dict):
+                        candidate = google_ai_model_quota(value)
+                        has_agron = bool(_google_agron_models(value))
+                        if (catalog is None or has_agron or (candidate and (
+                                fallback is None or _google_model_priority(candidate["modelId"], candidate.get("planLabel") == "Agron") < fallback[0]))):
+                            catalog = value
+                            if has_agron:
+                                fallback = None
+                combined = dict(value)
+                if catalog is not None:
+                    combined["models"] = catalog["models"]
+                quota_groups = _google_merge_quota_groups(quota_groups, value.get("groups"))
+                if quota_groups:
+                    combined["groups"] = quota_groups
+                packed = (status, json.dumps(combined), "")
+                supports_agron = bool(_google_agron_models(combined))
+                gemini_periods = _google_group_periods(combined)
+                complete_gemini = {"5h", "weekly"}.issubset(gemini_periods)
+                if supports_agron:
+                    periods = _google_group_periods(combined, agron=True)
+                    if "weekly" in periods and complete_gemini:
+                        return packed
+                    if periods:
+                        agron_summary = packed
+                elif gemini_periods:
+                    summary_fallback = packed
+                    if endpoint != "fetchAvailableModels" and "weekly" in gemini_periods:
+                        return packed
+                model = google_ai_model_quota(combined)
+                if model:
+                    priority = _google_model_priority(model["modelId"], model.get("planLabel") == "Agron")
+                    if fallback is None or priority <= fallback[0]:
+                        fallback = (priority, packed)
+                    if endpoint not in {"fetchAvailableModels", "retrieveUserQuotaSummary"} and fallback[0][0] <= 1:
+                        return fallback[1]
+                if endpoint == "fetchAvailableModels" and supports_agron:
+                    break
+                last_error = f"HTTP {status} no preferred Google AI quota @ {base}/{endpoint}"
             except HTTPError as error:
                 last_error = f"HTTP {error.code} {error.reason} @ {base}/{endpoint}"
                 error.close()
-            except URLError as error:
-                last_error = f"{error.reason} @ {base}/{endpoint}"
-            except (ConnectionError, HTTPException) as error:
-                # One dropped connection must not abort the remaining hosts and endpoints.
-                last_error = f"{error or type(error).__name__} @ {base}/{endpoint}"
-            except TimeoutError:
+            except _GoogleTransportError as error:
+                last_error = f"{error} @ {base}/{endpoint}"
+            except _GoogleDeadlineExceeded:
                 if agron_summary:
                     return agron_summary
                 if summary_fallback and not _google_agron_models(catalog):
@@ -491,11 +555,11 @@ def _google_agron_models(payload):
                     for marker in ("argon", "agron"))}
 
 
-def _google_group_periods(payload, agron=False):
+def _google_group_buckets(payload, agron=False):
     value = _google_quota_value(payload)
     groups = value.get("groups")
     if not isinstance(groups, list):
-        return {}
+        return []
     groups = [group for group in groups if isinstance(group, dict)]
     if agron:
         groups = [g for g in groups if any(m in str(g.get("displayName", "")).lower() for m in ("argon", "agron"))]
@@ -507,8 +571,11 @@ def _google_group_periods(payload, agron=False):
     if group is None:
         group = next((g for g in groups if agron or "gemini" in str(g.get("displayName", "")).lower()), {})
     buckets = group.get("buckets")
-    if not isinstance(buckets, list):
-        return {}
+    return buckets if isinstance(buckets, list) else []
+
+
+def _google_group_periods(payload, agron=False):
+    buckets = _google_group_buckets(payload, agron=agron)
     periods = {}
     for bucket in buckets:
         if not isinstance(bucket, dict):
@@ -579,10 +646,14 @@ def google_ai_model_quota(payload):
 
 def google_ai_quota_periods(payload):
     """Extract explicit Gemini windows for rotation; model quotas have no period."""
+    buckets = _google_group_buckets(payload)
+    declared = {str(bucket.get("window", "")).lower() for bucket in buckets if isinstance(bucket, dict)}
     periods = _google_group_periods(payload)
-    if "5h" not in periods:
-        raise ValueError("Google AI did not return a valid Gemini 5-hour quota")
-    return {"fiveHour": periods["5h"], "weekly": periods.get("weekly")}
+    if "5h" in periods:
+        return {"fiveHour": periods["5h"], "weekly": periods.get("weekly")}
+    if "5h" not in declared and "weekly" in periods:
+        return {"fiveHour": None, "weekly": periods["weekly"], "weeklyOnly": True}
+    raise ValueError("Google AI did not return a valid Gemini 5-hour quota")
 
 
 def query_agy_quotas(accounts, credentials, account_ids):
@@ -1689,7 +1760,12 @@ def refresh_account(definition, credentials, claude_catalog):
             refresh_token = definition.get("refreshToken") or credentials.get("googleAi", {}).get("refreshToken", "")
             proxy = definition.get("proxy") or os.environ.get("GOOGLE_AI_PROXY", "")
             if refresh_token:
-                code, stdout, stderr = execute_google_ai({"refreshToken": refresh_token, "proxy": proxy})
+                code, stdout, stderr = execute_google_ai(
+                    {"refreshToken": refresh_token, "proxy": proxy},
+                    timeout=6,
+                    deadline=time.monotonic() + 60,
+                    attempts=6,
+                )
             else:
                 code, stdout, stderr = execute_curl(definition.get("curl", ""))
         elif source == "kimi" and definition.get("kimiRefreshToken"):

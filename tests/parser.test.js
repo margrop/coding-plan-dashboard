@@ -767,6 +767,12 @@ test('browser Google AI normalization matches parser for both response shapes', 
     { ...argonQuota(), models: { ...argonQuota().models,
       'gemini-3.8-flash-tiered': { quotaInfo: { remainingFraction: 0.5 } } } },
     currentGoogleModels(), { data: currentGoogleModels() },
+    { models: { 'gemini-4-hydrogen-high': { quotaInfo: { remainingFraction: 1 } } },
+      groups: [{ displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: 0.9897 }] }] },
+    { models: { 'gemini-4-hydrogen-high': { quotaInfo: { remainingFraction: 1 } } },
+      groups: [{ displayName: 'Gemini Models', buckets: [
+        { window: '5h', remainingFraction: 0.9 }, { window: 'weekly', remainingFraction: 0.97 }
+      ] }] },
     { ...argonQuota(), groups: [...argonQuota().groups, { displayName: 'Gemini Models', buckets: [
       { window: '5h', remainingFraction: 0.2 }, { window: 'weekly', remainingFraction: 0.8 }
     ] }] }]) {
@@ -815,7 +821,7 @@ function hiddenPanelContext(requestDefinitions, state) {
   return { context, node, writes };
 }
 
-test('hidden Google Argon rows use Gemini weekly quota and other Google accounts remain restorable', () => {
+test('hidden Google rows show Gemini weekly quota with progress bars for both Argon and regular accounts', () => {
   const payload = argonQuota();
   payload.groups[0].buckets[0].remainingFraction = 0;
   payload.groups.push({ displayName: 'Gemini Models', buckets: [
@@ -832,14 +838,21 @@ test('hidden Google Argon rows use Gemini weekly quota and other Google accounts
   const before = JSON.stringify({ accounts, state });
   const { context, node, writes } = hiddenPanelContext(accounts, state);
   const rows = node('#hiddenList').innerHTML;
-  assert.equal((rows.match(/class="hidden-row"/g) || []).length, 2);
+  assert.equal((rows.match(/class="hidden-row"/g) || []).length, 3);
+  assert.ok(rows.indexOf('Google AI · Argon 示例') < rows.indexOf('Google AI · 普通示例'));
+  assert.ok(rows.indexOf('Google AI · 普通示例') < rows.indexOf('Kimi · 其他平台示例'));
+  assert.ok(rows.includes('Google AI · 普通示例'));
+  assert.ok(rows.includes('>Gemini（Pro）<'));
+  assert.ok(rows.includes('20.00%'));
+  const plainWidth = rows.match(/Google AI · 普通示例[\s\S]*?<span class="lp-bar"><span class="fill good" style="width:([^"]+)%"><\/span><\/span>/);
+  assert.ok(plainWidth && Math.abs(Number(plainWidth[1]) - 20) < 1e-6);
   assert.ok(rows.includes('周额度已用'));
   assert.ok(rows.includes('25.00%'));
+  assert.ok(rows.includes('style="width:25%"'));
   assert.ok(rows.includes('data-reset-wait="2026-12-03T00:00:00Z"'));
   assert.ok(rows.includes('Gemini 通用模型 · 周额度已使用'));
   assert.ok(!rows.includes('100.00%'));
   assert.ok(rows.includes('42.00%'));
-  assert.ok(!rows.includes('普通示例'));
   assert.ok(node('#hiddenSelect').innerHTML.includes('value="acc_plain">Google AI · 普通示例（已隐藏）'));
   assert.equal(JSON.stringify({ accounts, state }), before);
   assert.equal(state.acc_argon.used, 100);
@@ -848,17 +861,49 @@ test('hidden Google Argon rows use Gemini weekly quota and other Google accounts
   node('#hiddenSelect').value = 'acc_plain';
   context.showAccount(node('#hiddenSelect').value);
   assert.deepEqual(writes, [['acc_argon', 'acc_other']]);
+  assert.equal((node('#hiddenList').innerHTML.match(/class="hidden-row"/g) || []).length, 2);
+  assert.ok(!node('#hiddenList').innerHTML.includes('普通示例'));
   assert.ok(node('#hiddenSelect').innerHTML.includes('value="acc_plain">Google AI · 普通示例</option>'));
   assert.equal(JSON.stringify({ accounts, state }), before);
 });
 
-test('hidden Google accounts without Argon need no usage rows and retain the restore dropdown', () => {
+test('hidden Google accounts without Argon show weekly progress bar or unavailable state and remain restorable', () => {
   const accounts = { acc_plain: { source: 'googleAi', label: '普通示例' } };
-  for (const state of [{}, { acc_plain: normalizeGoogleAi(currentGoogleModels()) }]) {
+  const highUsage = normalizeGoogleAi({ groups: [{ displayName: 'Gemini Models', buckets: [
+    { window: '5h', remainingFraction: 0.9 },
+    { window: 'weekly', remainingFraction: 0.1, resetTime: '2026-12-04T00:00:00Z' }
+  ] }] });
+  {
+    const { node, context, writes } = hiddenPanelContext(accounts, { acc_plain: highUsage });
+    const rows = node('#hiddenList').innerHTML;
+    assert.equal((rows.match(/class="hidden-row"/g) || []).length, 1);
+    assert.ok(rows.includes('周额度已用'));
+    assert.ok(rows.includes('90.00%'));
+    assert.ok(rows.includes('class="fill "'));
+    assert.ok(rows.includes('style="width:90%"'));
+    assert.ok(rows.includes('data-reset-wait="2026-12-04T00:00:00Z"'));
+    assert.ok(rows.includes('showAccount(\'acc_plain\')'));
+    context.showAccount('acc_plain');
+    assert.deepEqual(writes, [[]]);
+    assert.ok(node('#hiddenList').innerHTML.includes('当前没有被隐藏的账号'));
+  }
+  const unavailableCases = [
+    {},
+    { acc_plain: normalizeGoogleAi({ groups: [{ displayName: 'Gemini Models', buckets: [{ window: '5h', remainingFraction: 0.25 }] }] }) },
+    { acc_plain: normalizeGoogleAi({ buckets: [{ modelId: 'gemini-3.8-flash', remainingFraction: 0.25 }] }) },
+    { acc_plain: { periods: [null, { name: 'weekly', usedPercent: null }] } },
+    { acc_plain: { periods: [{ name: 'weekly', usedPercent: NaN }] } },
+    { acc_plain: { periods: [{ name: 'weekly', usedPercent: 10, available: false }] } }
+  ];
+  for (const state of unavailableCases) {
     const { node, context, writes } = hiddenPanelContext(accounts, state);
-    assert.ok(node('#hiddenList').innerHTML.includes('下拉列表恢复'));
-    assert.ok(!node('#hiddenList').innerHTML.includes('hidden-row'));
-    assert.ok(!node('#hiddenList').innerHTML.includes('当前没有被隐藏的账号'));
+    const rows = node('#hiddenList').innerHTML;
+    assert.equal((rows.match(/class="hidden-row"/g) || []).length, 1);
+    assert.ok(rows.includes('Google AI · 普通示例'));
+    assert.ok(rows.includes('暂无周额度数据'));
+    assert.ok(rows.includes('<span class="lp-bar"></span>'));
+    assert.ok(rows.includes('data-reset-wait=""'));
+    assert.ok(!rows.includes('%'));
     assert.ok(node('#hiddenSelect').innerHTML.includes('acc_plain'));
     context.showAccount('acc_plain');
     assert.deepEqual(writes, [[]]);
@@ -886,6 +931,48 @@ test('hidden Argon quota never borrows Argon or model usage when the Gemini week
   const { node } = hiddenPanelContext(accounts, { acc_argon: normalizeGoogleAi(payload) });
   assert.ok(node('#hiddenList').innerHTML.includes('100.00%'));
   assert.ok(node('#hiddenList').innerHTML.includes('暂无重置时间'));
+});
+
+test('hidden Google accounts sort Argon entries before non-Argon entries while preserving channel and intra-group card order', () => {
+  const accounts = {
+    acc_plain_1: { source: 'googleAi', label: '普通一号' },
+    acc_kimi_1: { source: 'kimi', label: 'Kimi一号' },
+    acc_argon_1: { source: 'googleAi', label: 'Argon一号' },
+    acc_plain_2: { source: 'googleAi', label: '普通二号' },
+    acc_agron_2: { source: 'googleAi', label: 'Agron二号' },
+    acc_unloaded: { source: 'googleAi', label: '未加载号' },
+    acc_kimi_2: { source: 'kimi', label: 'Kimi二号' }
+  };
+  const state = {
+    acc_plain_1: normalizeGoogleAi(currentGoogleModels()),
+    acc_kimi_1: { periods: [{ name: 'weekly', usedPercent: 10 }] },
+    acc_argon_1: normalizeGoogleAi(argonQuota()),
+    acc_plain_2: normalizeGoogleAi(currentGoogleModels()),
+    acc_agron_2: normalizeGoogleAi(agronQuota()),
+    acc_kimi_2: { periods: [{ name: 'weekly', usedPercent: 20 }] }
+  };
+  const { node } = hiddenPanelContext(accounts, state);
+  const rows = node('#hiddenList').innerHTML;
+  const labels = [...rows.matchAll(/<span class="name">([^<]+)<\/span>/g)].map(match => match[1]);
+  assert.deepEqual(labels, [
+    'Google AI · Argon一号',
+    'Google AI · Agron二号',
+    'Google AI · 普通一号',
+    'Google AI · 普通二号',
+    'Google AI · 未加载号',
+    'Kimi · Kimi一号',
+    'Kimi · Kimi二号'
+  ]);
+  const selectLabels = [...node('#hiddenSelect').innerHTML.matchAll(/<option value="[^"]+">([^<]+)<\/option>/g)].map(match => match[1]);
+  assert.deepEqual(selectLabels, [
+    'Google AI · 普通一号（已隐藏）',
+    'Kimi · Kimi一号（已隐藏）',
+    'Google AI · Argon一号（已隐藏）',
+    'Google AI · 普通二号（已隐藏）',
+    'Google AI · Agron二号（已隐藏）',
+    'Google AI · 未加载号（已隐藏）',
+    'Kimi · Kimi二号（已隐藏）'
+  ]);
 });
 
 test('Argon details retain independent Gemini five-hour and weekly windows', () => {
@@ -1050,4 +1137,57 @@ test('failed ordering saves restore the previous order and report the failure', 
     assert.equal(alerts.length, 1);
     assert.match(alerts[0], /保存显示顺序失败/);
   }
+});
+
+test('classifies Google AI Starter, Trial and Pro tiers and renders tier labels', () => {
+  const starter = normalizeGoogleAi({
+    models: { 'gemini-4-hydrogen-high': { quotaInfo: { remainingFraction: 1 } } },
+    groups: [{ displayName: 'Gemini Models', buckets: [
+      { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.9897 }
+    ] }]
+  });
+  const trial = normalizeGoogleAi({
+    models: { 'gemini-4-hydrogen-high': { quotaInfo: { remainingFraction: 1 } } },
+    groups: [{ displayName: 'Gemini Models', buckets: [
+      { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.9 },
+      { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.97 }
+    ] }]
+  });
+  const pro = normalizeGoogleAi({
+    models: {
+      'gemini-4-hydrogen-high': { quotaInfo: { remainingFraction: 1 } },
+      'gemini-4-neon-high': { quotaInfo: { remainingFraction: 1 } },
+      'claude-opus-5-5-high': { quotaInfo: { remainingFraction: 1 } }
+    },
+    groups: [
+      { displayName: 'Gemini Models', buckets: [
+        { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.95 },
+        { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.99 }
+      ] },
+      { displayName: 'Claude and GPT models', buckets: [
+        { bucketId: '3p-5h', window: '5h', remainingFraction: 1 },
+        { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0.5 }
+      ] }
+    ]
+  });
+  assert.equal(starter.tierLabel, 'Starter');
+  assert.equal(trial.tierLabel, 'Trial');
+  assert.equal(pro.tierLabel, 'Pro');
+  assert.equal(starter.planLabel, undefined);
+  assert.equal(trial.planLabel, undefined);
+  assert.equal(pro.planLabel, undefined);
+  const accounts = {
+    acc_starter: { source: 'googleAi', label: 'm_xu' },
+    acc_trial: { source: 'googleAi', label: 'mk26' },
+    acc_pro: { source: 'googleAi', label: '8911' }
+  };
+  const { node } = hiddenPanelContext(accounts, {
+    acc_starter: starter,
+    acc_trial: trial,
+    acc_pro: pro
+  });
+  const rows = node('#hiddenList').innerHTML;
+  assert.ok(rows.includes('>Gemini（Starter）<'));
+  assert.ok(rows.includes('>Gemini（Trial）<'));
+  assert.ok(rows.includes('>Gemini（Pro）<'));
 });

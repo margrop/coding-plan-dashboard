@@ -45,7 +45,8 @@ AgentPlan、Kimi Code、LongCat、千问 AI、智谱 AI CodingPlan 和 Google AI
 - Any quota card can be hidden from the dashboard via its **隐藏** button. Hidden
   accounts are listed in the **已隐藏账号** panel, sorted by provider channel so that all
   accounts of the same channel (for example 火山方舟 CodingPlan / AgentPlan, or the Codex
-  sources) stay together; channels follow the card order and accounts inside a channel
+  sources) stay together; channels follow the card order, within Google AI Argon
+  accounts appear before non-Argon accounts, and accounts inside each group
   keep their card order. Each row also shows the longest quota period as text (e.g.
   周已用 / 月已用 / 订阅已用 + 百分比 + 剩余时间, using the same calculation as the
   card summary) with a mini progress bar in the same bar style as the cards next to the
@@ -58,7 +59,8 @@ AgentPlan、Kimi Code、LongCat、千问 AI、智谱 AI CodingPlan 和 Google AI
   (separate from the display order) and is cleaned up automatically when an account is
   deleted; hidden cards are still refreshed by the server.
   / 每张卡片可点击 **隐藏** 从面板中收起。**已隐藏账号** 面板按渠道分组排序，同一渠道的多个
-  账号相邻展示（渠道顺序跟随卡片顺序，渠道内保持卡片顺序）；每行以文字显示该账号最长周期的
+  账号相邻展示（渠道顺序跟随卡片顺序，Google AI 渠道内 Argon 账号排在非 Argon 账号
+  之前，各组内保持卡片顺序）；每行以文字显示该账号最长周期的
   额度已使用百分比与剩余时间（区分周额度 / 月额度 / 订阅额度等，口径与卡片汇总一致），百分比
   旁附带与卡片同风格的迷你进度条；周期名、百分比+进度条、剩余时间同一行分三列固定宽度、上下
   对齐，且不增加行高。列表中使用「Code」「Gemini」「订阅已用」「模型已用」等短标签，悬停可查看
@@ -122,13 +124,14 @@ AgentPlan、Kimi Code、LongCat、千问 AI、智谱 AI CodingPlan 和 Google AI
   / 响应式布局：窄于 1100px 时，隐藏账号行堆叠为“账号/套餐”一行加“额度”一行，完整保留
   周额度 / 月额度等周期名（不再被省略号截断），剩余时间在放不下时自动换行；桌面端维持单行
   对齐列。长 `<code>` 路径可换行，避免手机上出现横向滚动。
-- In the hidden-account list, Google AI accounts with Argon show the ordinary
-  **Gemini weekly** usage and its reset time as **周额度已用**. If that weekly bucket
-  is missing, the row shows unavailable data. Google accounts without Argon appear
-  only in the restore dropdown, where they can still be restored normally.
-  / 已隐藏的 Google AI 账号中，支持 Argon 的账号显示 Gemini 通用模型的“周额度已用”
-  及对应重置时间；缺少该周额度时显示暂无数据。不支持 Argon 的 Google 账号仅保留在
-  恢复显示的下拉列表中。
+- In the hidden-account list, all hidden Google AI accounts (with or without Argon)
+  show the ordinary **Gemini weekly** usage, progress bar and reset time as **周额度已用**
+  with a **恢复显示** button, with Argon accounts listed ahead of non-Argon accounts.
+  If that weekly bucket is missing, the row shows unavailable
+  data without borrowing Argon or per-model quota.
+  / 已隐藏的所有 Google AI 账号（无论是否支持 Argon）均在隐藏列表中显示 Gemini 通用模型的
+  “周额度已用”、进度条、重置时间及“恢复显示”按钮，其中支持 Argon 的账号排在非 Argon
+  账号之前；缺少该周额度时显示暂无周额度数据，不借用 Argon 或单模型额度。
 
 ## File Layout
 

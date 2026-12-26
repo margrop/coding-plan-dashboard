@@ -74,6 +74,69 @@ class QuotaApiTests(unittest.TestCase):
             'fiveHour': {'remainingPercent': 0, 'resetAt': None}, 'weekly': None,
         })
 
+    def test_weekly_only_gemini_group_is_valid_without_falling_back_to_models(self):
+        payload = {
+            'models': {'gemini-4-hydrogen-sonar': {'quotaInfo': {'remainingFraction': 1}}},
+            'groups': [{'displayName': 'Gemini Models', 'buckets': [{
+                'bucketId': 'gemini-weekly', 'window': 'weekly',
+                'remainingFraction': 0, 'resetTime': '2026-12-10T06:27:40Z',
+            }]}],
+        }
+        self.assertEqual(google_ai_quota_periods(payload), {
+            'fiveHour': None,
+            'weekly': {'remainingPercent': 0, 'resetAt': '2026-12-10T06:27:40Z'},
+            'weeklyOnly': True,
+        })
+        with mock.patch('server.execute_google_ai', return_value=(200, json.dumps(payload), '')):
+            response = query_agy_quotas({'acc_alpha': {'source': 'googleAi', 'refreshToken': 'REDACTED'}}, {}, ['acc_alpha'])
+        account = response['accounts']['acc_alpha']
+        self.assertTrue(account['ok'])
+        self.assertTrue(account['weeklyOnly'])
+        self.assertIsNone(account['fiveHour'])
+        self.assertEqual(account['weekly'], {'remainingPercent': 0, 'resetAt': '2026-12-10T06:27:40Z'})
+        self.assertIsNone(account['fallback'])
+
+    def test_retrieve_user_quota_summary_resolves_project_after_403(self):
+        weekly_only = {'groups': [{'displayName': 'Gemini Models', 'buckets': [{
+            'bucketId': 'gemini-weekly', 'window': 'weekly',
+            'remainingFraction': 0, 'resetTime': '2026-12-10T06:27:40Z',
+        }]}]}
+        seen_bodies = []
+
+        class Response(BytesIO):
+            status = 200
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(request, timeout=None):
+            url = request.full_url
+            raw = request.data.decode('utf-8') if request.data else ''
+            seen_bodies.append((url, raw))
+            if 'oauth2' in url:
+                return Response(b'{"access_token": "REDACTED"}')
+            if url.endswith(':fetchAvailableModels'):
+                return Response(json.dumps(model_quota('gemini-4-hydrogen-sonar', 1)).encode())
+            if url.endswith(':loadCodeAssist'):
+                return Response(json.dumps({'cloudaicompanionProject': 'aicode-consumers'}).encode())
+            if url.endswith(':retrieveUserQuotaSummary'):
+                parsed = json.loads(raw or '{}')
+                if parsed.get('project') == 'aicode-consumers':
+                    return Response(json.dumps(weekly_only).encode())
+                raise HTTPError(url, 403, 'Forbidden', {}, BytesIO(b'{"error":{"code":403}}'))
+            raise HTTPError(url, 404, 'Not Found', {}, BytesIO())
+
+        with mock.patch('server._google_opener', return_value=None), mock.patch('server.urlopen', side_effect=fake_urlopen):
+            code, body, error = execute_google_ai({'refreshToken': 'REDACTED'})
+        self.assertEqual((code, error), (200, ''))
+        periods = google_ai_quota_periods(json.loads(body))
+        self.assertTrue(periods['weeklyOnly'])
+        self.assertIsNone(periods['fiveHour'])
+        self.assertEqual(periods['weekly']['remainingPercent'], 0)
+        summary_bodies = [json.loads(raw or '{}') for url, raw in seen_bodies if url.endswith(':retrieveUserQuotaSummary')]
+        self.assertIn({'project': 'aicode-consumers'}, summary_bodies)
+
     def test_preserves_reported_reset_without_inventing_missing_reset(self):
         payload = quota()
         payload['groups'][1]['buckets'][1]['resetTime'] = '2026-01-01T05:00:00Z'
@@ -154,22 +217,59 @@ class QuotaApiTests(unittest.TestCase):
     def test_skips_quota_host_without_gemini_group(self):
         third_party = {'groups': [{'displayName': 'Claude and GPT models', 'buckets': [{'window': '5h', 'remainingFraction': 1}]}]}
         seen, fake = self._fake_google({
-            'https://cloudcode-pa.googleapis.com': third_party,
-            'https://daily-cloudcode-pa.googleapis.com': quota(),
+            'https://daily-cloudcode-pa.googleapis.com': third_party,
+            'https://cloudcode-pa.googleapis.com': quota(),
         })
         with mock.patch('server._google_opener', return_value=None), mock.patch('server.urlopen', side_effect=fake):
             code, body, error = execute_google_ai({'refreshToken': 'REDACTED'})
         self.assertEqual((code, error), (200, ''))
         self.assertEqual(google_ai_quota_periods(json.loads(body))['fiveHour']['remainingPercent'], 80)
         quota_urls = [url for url in seen if 'oauth2' not in url]
-        self.assertEqual(quota_urls[0], 'https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels')
+        self.assertEqual(quota_urls[0], 'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels')
+
+    def test_daily_host_takes_precedence_over_stale_production_summary(self):
+        seen, fake = self._fake_google({
+            'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels': model_quota(),
+            'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': quota(five_hour=0.95, weekly=0.99),
+            'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': quota(five_hour=1.0, weekly=0.37),
+        })
+        with mock.patch('server._google_opener', return_value=None), mock.patch('server.urlopen', side_effect=fake):
+            code, body, error = execute_google_ai({'refreshToken': 'REDACTED'})
+        self.assertEqual((code, error), (200, ''))
+        self.assertEqual(google_ai_quota_periods(json.loads(body)), {
+            'fiveHour': {'remainingPercent': 95.0, 'resetAt': None},
+            'weekly': {'remainingPercent': 99.0, 'resetAt': None},
+        })
+        self.assertNotIn('https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary', seen)
+
+    def test_daily_weekly_only_starter_quota_stops_before_stale_production(self):
+        starter = {'groups': [{'displayName': 'Gemini Models', 'buckets': [
+            {'bucketId': 'gemini-weekly', 'window': 'weekly', 'remainingFraction': 0.9897},
+        ]}]}
+        stale = {'groups': [{'displayName': 'Gemini Models', 'buckets': [
+            {'bucketId': 'gemini-weekly', 'window': 'weekly', 'remainingFraction': 0},
+        ]}]}
+        seen, fake = self._fake_google({
+            'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels': model_quota(),
+            'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': starter,
+            'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': stale,
+        })
+        with mock.patch('server._google_opener', return_value=None), mock.patch('server.urlopen', side_effect=fake):
+            code, body, error = execute_google_ai({'refreshToken': 'REDACTED'})
+        self.assertEqual((code, error), (200, ''))
+        self.assertEqual(google_ai_quota_periods(json.loads(body)), {
+            'fiveHour': None,
+            'weekly': {'remainingPercent': 98.97, 'resetAt': None},
+            'weeklyOnly': True,
+        })
+        self.assertNotIn('https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary', seen)
 
     def test_dropped_connection_on_one_host_falls_through_to_next_host(self):
         from http.client import RemoteDisconnected
-        seen, fake = self._fake_google({'https://daily-cloudcode-pa.googleapis.com': quota()})
+        seen, fake = self._fake_google({'https://cloudcode-pa.googleapis.com': quota()})
 
         def flaky(request, timeout=None):
-            if request.full_url.startswith('https://cloudcode-pa.googleapis.com/'):
+            if request.full_url.startswith('https://daily-cloudcode-pa.googleapis.com/'):
                 seen.append(request.full_url)
                 raise RemoteDisconnected('Remote end closed connection without response')
             return fake(request, timeout)
@@ -177,7 +277,7 @@ class QuotaApiTests(unittest.TestCase):
             code, body, error = execute_google_ai({'refreshToken': 'REDACTED'})
         self.assertEqual((code, error), (200, ''))
         self.assertEqual(google_ai_quota_periods(json.loads(body))['fiveHour']['remainingPercent'], 80)
-        self.assertIn('https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels', seen)
+        self.assertIn('https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels', seen)
 
     def test_dropped_connection_everywhere_is_reported_without_raising(self):
         from http.client import RemoteDisconnected
@@ -190,6 +290,89 @@ class QuotaApiTests(unittest.TestCase):
             code, body, error = execute_google_ai({'refreshToken': 'REDACTED'})
         self.assertEqual((code, body), (1, ''))
         self.assertIn('Remote end closed connection without response', error)
+
+    def test_oauth_retries_same_client_after_transient_timeout(self):
+        from urllib.error import URLError
+        seen, fake = self._fake_google({
+            'https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels': model_quota(),
+            'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': quota(),
+        })
+        oauth_attempts = 0
+
+        def flaky_oauth(request, timeout=None):
+            nonlocal oauth_attempts
+            if 'oauth2' in request.full_url:
+                oauth_attempts += 1
+                if oauth_attempts == 1:
+                    raise URLError('The handshake operation timed out')
+                if oauth_attempts == 2:
+                    raise TimeoutError('The read operation timed out')
+            return fake(request, timeout)
+
+        with mock.patch('server._google_opener', return_value=None), mock.patch('server.urlopen', side_effect=flaky_oauth):
+            code, body, error = execute_google_ai({'refreshToken': 'REDACTED'}, attempts=3)
+        self.assertEqual((code, error), (200, ''))
+        self.assertEqual(oauth_attempts, 3)
+        self.assertEqual(google_ai_quota_periods(json.loads(body))['weekly']['remainingPercent'], 40)
+
+    def test_quota_read_timeout_retries_instead_of_aborting_or_degrading(self):
+        _, fake = self._fake_google({
+            'https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels': model_quota(),
+            'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': quota(),
+        })
+        counts = {}
+
+        def flaky_quota(request, timeout=None):
+            url = request.full_url
+            counts[url] = counts.get(url, 0) + 1
+            if url.endswith(':fetchAvailableModels') and counts[url] == 1:
+                raise TimeoutError('The read operation timed out')
+            if url.endswith(':retrieveUserQuotaSummary') and counts[url] <= 2:
+                raise TimeoutError('The read operation timed out')
+            return fake(request, timeout)
+
+        with mock.patch('server._google_opener', return_value=None), mock.patch('server.urlopen', side_effect=flaky_quota):
+            code, body, error = execute_google_ai({'refreshToken': 'REDACTED'}, attempts=3)
+        self.assertEqual((code, error), (200, ''))
+        periods = google_ai_quota_periods(json.loads(body))
+        self.assertEqual(periods['fiveHour']['remainingPercent'], 80)
+        self.assertEqual(periods['weekly']['remainingPercent'], 40)
+
+    def test_per_request_timeout_falls_through_to_next_host_instead_of_raising(self):
+        seen, fake = self._fake_google({'https://cloudcode-pa.googleapis.com': quota()})
+
+        def primary_times_out(request, timeout=None):
+            if request.full_url.startswith('https://daily-cloudcode-pa.googleapis.com/'):
+                seen.append(request.full_url)
+                raise TimeoutError('The read operation timed out')
+            return fake(request, timeout)
+
+        with mock.patch('server._google_opener', return_value=None), mock.patch('server.urlopen', side_effect=primary_times_out):
+            code, body, error = execute_google_ai({'refreshToken': 'REDACTED'}, attempts=2)
+        self.assertEqual((code, error), (200, ''))
+        self.assertEqual(google_ai_quota_periods(json.loads(body))['fiveHour']['remainingPercent'], 80)
+        self.assertIn('https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels', seen)
+
+    def test_retry_uses_fresh_request_after_proxy_mutation(self):
+        _, fake = self._fake_google({
+            'https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels': model_quota(),
+            'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': quota(),
+        })
+        seen_types = []
+
+        class MutatingOpener:
+            def open(self, request, timeout=None):
+                seen_types.append((request.full_url, request.type))
+                # Simulate urllib ProxyHandler mutating Request.type from https to http.
+                request.set_proxy('127.0.0.1:8080', 'http')
+                if len(seen_types) == 2:
+                    raise TimeoutError('The read operation timed out')
+                return fake(request, timeout)
+
+        with mock.patch('server._google_opener', return_value=MutatingOpener()):
+            code, body, error = execute_google_ai({'refreshToken': 'REDACTED', 'proxy': 'http://127.0.0.1:8080'}, attempts=3)
+        self.assertEqual((code, error), (200, ''))
+        self.assertTrue(all(scheme == 'https' for _, scheme in seen_types), seen_types)
 
     def test_third_party_only_response_is_not_successful_gemini_quota(self):
         third_party = {'groups': [{'displayName': 'Claude and GPT models', 'buckets': [{'window': '5h', 'remainingFraction': 1}]}]}
@@ -273,9 +456,9 @@ class QuotaApiTests(unittest.TestCase):
 
     def test_later_model_host_can_enable_agron_before_accepting_legacy_summary(self):
         _, fake = self._fake_google({
-            'https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels': model_quota(),
-            'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels': {'models': agron_quota()['models']},
-            'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': {'groups': agron_quota()['groups']},
+            'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels': model_quota(),
+            'https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels': {'models': agron_quota()['models']},
+            'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': {'groups': agron_quota()['groups']},
         })
         with mock.patch('server._google_opener', return_value=None), mock.patch('server.urlopen', side_effect=fake):
             code, body, error = execute_google_ai({'refreshToken': 'REDACTED'})
@@ -286,9 +469,9 @@ class QuotaApiTests(unittest.TestCase):
         five_hour = agron_quota(weekly=None)
         weekly = agron_quota()
         _, fake = self._fake_google({
-            'https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels': {'models': weekly['models']},
-            'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': {'groups': five_hour['groups']},
-            'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': {'groups': weekly['groups']},
+            'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels': {'models': weekly['models']},
+            'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': {'groups': five_hour['groups']},
+            'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': {'groups': weekly['groups']},
         })
         with mock.patch('server._google_opener', return_value=None), mock.patch('server.urlopen', side_effect=fake):
             code, body, error = execute_google_ai({'refreshToken': 'REDACTED'})
@@ -298,9 +481,9 @@ class QuotaApiTests(unittest.TestCase):
     def test_argon_weekly_does_not_stop_lookup_before_regular_gemini_windows(self):
         catalog = argon_quota()
         seen, fake = self._fake_google({
-            'https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels': {'models': catalog['models']},
-            'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': {'groups': catalog['groups']},
-            'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': quota(),
+            'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels': {'models': catalog['models']},
+            'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': {'groups': catalog['groups']},
+            'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': quota(),
         })
         with mock.patch('server._google_opener', return_value=None), mock.patch('server.urlopen', side_effect=fake):
             code, body, error = execute_google_ai({'refreshToken': 'REDACTED'})
@@ -313,13 +496,13 @@ class QuotaApiTests(unittest.TestCase):
             'weekly': {'remainingPercent': 40, 'resetAt': None},
         })
         self.assertTrue(provider_response_ok('googleAi', code, body))
-        self.assertTrue(seen[-1].startswith('https://daily-cloudcode-pa.googleapis.com/'))
+        self.assertTrue(seen[-1].startswith('https://cloudcode-pa.googleapis.com/'))
 
     def test_regular_gemini_windows_are_combined_across_summary_hosts(self):
         _, fake = self._fake_google({
-            'https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels': model_quota(),
-            'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': quota(five_hour=0.2, weekly=None),
-            'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': quota(five_hour=0.8, weekly=0.4),
+            'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels': model_quota(),
+            'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': quota(five_hour=0.2, weekly=None),
+            'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary': quota(five_hour=0.8, weekly=0.4),
         })
         with mock.patch('server._google_opener', return_value=None), mock.patch('server.urlopen', side_effect=fake):
             code, body, error = execute_google_ai({'refreshToken': 'REDACTED'})
@@ -668,6 +851,20 @@ class RotationTests(unittest.TestCase):
 
     def test_known_exhausted_weekly_account_is_not_usable(self):
         self.assertEqual(self.select(self.response(20, 90, 0)), ('alpha', 20))
+
+    def test_weekly_only_account_uses_weekly_quota_instead_of_model_fallback(self):
+        response = self.response(99, 10, 10, 92)
+        response['accounts']['acc_beta'] = {
+            'ok': True,
+            'updatedAt': self.now.isoformat(),
+            'fiveHour': None,
+            'weekly': {'remainingPercent': 0, 'resetAt': (self.now + timedelta(days=7)).isoformat()},
+            'weeklyOnly': True,
+            'fallback': None,
+        }
+        self.assertEqual(self.select(response, current='beta'), ('alpha', 92))
+        response['accounts']['acc_beta']['weekly']['remainingPercent'] = 100
+        self.assertEqual(self.select(response, current='alpha'), ('beta', 100))
 
     def test_all_zero_quotas_remain_valid_and_keep_current(self):
         self.assertEqual(self.select(self.response(0, 0), current='beta'), ('beta', 0))
