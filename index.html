@@ -72,7 +72,7 @@ input,textarea,.field select{background:var(--panel);border-color:var(--line);co
 .hidden-restore .select-wide{flex:1 1 auto;min-width:0;width:auto;padding:6px 10px;font-size:12px;border-radius:7px}
 .hidden-row{display:flex;align-items:center;gap:10px;padding:9px 12px;border:1px solid var(--line);border-radius:11px;background:var(--panel2)}
 .hidden-row .name{color:var(--text);flex:0 0 15rem;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.hidden-row .sub{color:var(--muted);font-size:12px;flex:0 0 5rem;max-width:5rem;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hidden-row .sub{color:var(--muted);font-size:12px;flex:0 0 8.5rem;max-width:8.5rem;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hidden-row .longest{display:inline-grid;grid-template-columns:6rem 8rem 9rem;align-items:center;gap:8px;color:var(--muted);font-size:12px;flex:0 0 auto}
 .hidden-row .lp-value{display:flex;align-items:center;gap:6px;justify-content:flex-end}
 .hidden-row .lp-pct{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;flex:0 0 4.2rem}
@@ -328,13 +328,26 @@ function normalizeGoogleAi(payload) {
     const { modelId, ...quota } = geminiModel;
     geminiPeriods.push({ ...quota, name: 'gemini-model', label: `${modelId} · 模型额度` });
   }
+  const hasProModels = [...allModels.keys()].some(id => /^(claude|gpt)-/i.test(id)
+    || /^gemini-\d+(?:\.\d+)*-(?:neon|carbon)\b/i.test(id));
+  const hasProGroups = groups.some(item => {
+    const name = String(item.displayName || '').toLowerCase();
+    if (name && !isArgon(name) && !name.includes('gemini')) return true;
+    return Array.isArray(item.buckets) && item.buckets.some(bucket => /^3p-/i.test(String(bucket?.bucketId || '')));
+  });
+  const tierLabel = supportsAgron ? null
+    : (hasProGroups || hasProModels) ? 'Pro'
+    : windows.has('5h') ? 'Trial'
+    : windows.has('weekly') ? 'Starter'
+    : null;
+  const tierInfo = tierLabel ? { tierLabel } : {};
   const periods = (supportsAgron ? ['weekly', '5h'] : ['5h', 'weekly'])
     .filter(name => windows.has(name)).map(name => windows.get(name));
   if (periods.length) {
     const used = supportsAgron ? periods[0].usedPercent : Math.max(...periods.map(item => item.usedPercent));
     if (supportsAgron) for (const item of periods)
       item.label = `${modelName} · ${item.name === 'weekly' ? '周限额' : '5小时限额'}`;
-    return { limit: 100, used, remaining: 100 - used, unit: '%', periods: [...periods, ...geminiPeriods], ...modelDetails,
+    return { limit: 100, used, remaining: 100 - used, unit: '%', periods: [...periods, ...geminiPeriods], ...modelDetails, ...tierInfo,
       ...(supportsAgron ? { modelId: agronModels[0][0], modelName, planLabel: 'Agron',
         quotaSource: 'agron', primaryPeriodName: periods[0].name } : {}), updatedAt: now() };
   }
@@ -343,7 +356,7 @@ function normalizeGoogleAi(payload) {
   const { modelId, ...selected } = models[0];
   if (supportsAgron) selected.label = `${modelName} · 模型额度`;
   return { limit: 100, used: selected.usedPercent, remaining: selected.remainingPercent,
-    unit: '%', periods: [selected, ...geminiPeriods], ...modelDetails, modelId, quotaSource: 'model',
+    unit: '%', periods: [selected, ...geminiPeriods], ...modelDetails, ...tierInfo, modelId, quotaSource: 'model',
     ...(supportsAgron ? { modelName, planLabel: 'Agron', primaryPeriodName: selected.name } : {}),
     updatedAt: now() };
 }
@@ -411,7 +424,7 @@ function render(){
   renderRefreshAlert();
   $('#cards').innerHTML=accounts.map(([id,acc],index)=>{
     const source=SOURCES[acc.source]||{name:acc.source,sub:'',logo:'?',className:''};
-    const item=state[id],error=refreshErrors[id],subtitle=acc.source==='googleAi'&&item?.planLabel==='Agron'?compactSourceSubtitle(acc.source,item):source.sub;
+    const item=state[id],error=refreshErrors[id],subtitle=acc.source==='googleAi'&&(item?.planLabel==='Agron'||item?.tierLabel)?compactSourceSubtitle(acc.source,item):source.sub;
     const loginExpired=qianwenLoginExpired(acc.source,error);
     const [label,kind]=error?[loginExpired?'登录已失效':`异常 HTTP ${error.status??'未知'}`,'bad']:status(item);
     const expired=item&&item.limit===0;
@@ -481,14 +494,15 @@ async function saveOrder(order){const response=await fetch('/api/order',{method:
 async function saveHidden(){try{await fetch('/api/hidden',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hidden:[...hiddenIds]})})}catch{}}
 function accountLabel(acc){const label=String(acc?.label||'');return acc?.source==='claude'?Array.from(label).slice(0,5).join(''):label}
 function accountDisplayName(id){const acc=requestDefinitions[id];if(!acc)return id;const name=SOURCES[acc.source]?.name||acc.source;return acc.label?`${name} · ${accountLabel(acc)}`:name}
-function longestPeriodText(id){const item=state[id],google=requestDefinitions[id]?.source==='googleAi',weekly=google&&item?.planLabel==='Agron'?(item.periods||[]).find(period=>period.name==='gemini-weekly'&&period.available!==false&&Number.isFinite(period.usedPercent)):null,info=google?(weekly?{used:weekly.usedPercent,label:'周额度',resetAt:weekly.resetAt||null}:null):longestPeriodInfo(item);if(!info)return`<span class="lp-name">${google?'暂无周额度数据':'暂无额度数据'}</span><span class="lp-value"><span class="lp-pct">-</span><span class="lp-bar"></span></span><span class="lp-reset" data-reset-wait="">-</span>`;const value=Math.max(0,Math.min(100,info.used)),label=google?'周额度已用':item?.modelId&&item?.quotaSource!=='agron'?'模型已用':`${info.label.replace(/额度$/,'')}已用`,title=google?'Gemini 通用模型 · 周额度已使用':`${info.label}已使用`;return`<span class="lp-name" title="${escapeHtml(title)}">${escapeHtml(label)}</span><span class="lp-value"><span class="lp-pct">${value.toFixed(2)}%</span><span class="lp-bar"><span class="fill ${value<80?'good':''}" style="width:${value}%"></span></span></span><span class="lp-reset" data-reset-wait="${info.resetAt??''}">${escapeHtml(waitText(info.resetAt))}</span>`}
-function compactSourceSubtitle(source,data){if(source==='googleAi'&&data?.planLabel==='Agron')return data.modelName==='GEMINI 4 ARGON'?'Argon':'Agron';return{googleAi:'Gemini',claude:'OAuth',kimi:'Code'}[source]||SOURCES[source]?.sub||''}
+function longestPeriodText(id){const item=state[id],google=requestDefinitions[id]?.source==='googleAi',weeklyName=item?.planLabel==='Agron'?'gemini-weekly':'weekly',weekly=google?(item?.periods||[]).find(period=>period?.name===weeklyName&&period.available!==false&&Number.isFinite(period.usedPercent)):null,info=google?(weekly?{used:weekly.usedPercent,label:'周额度',resetAt:weekly.resetAt||null}:null):longestPeriodInfo(item);if(!info)return`<span class="lp-name">${google?'暂无周额度数据':'暂无额度数据'}</span><span class="lp-value"><span class="lp-pct">-</span><span class="lp-bar"></span></span><span class="lp-reset" data-reset-wait="">-</span>`;const value=Math.max(0,Math.min(100,info.used)),label=google?'周额度已用':item?.modelId&&item?.quotaSource!=='agron'?'模型已用':`${info.label.replace(/额度$/,'')}已用`,title=google?'Gemini 通用模型 · 周额度已使用':`${info.label}已使用`;return`<span class="lp-name" title="${escapeHtml(title)}">${escapeHtml(label)}</span><span class="lp-value"><span class="lp-pct">${value.toFixed(2)}%</span><span class="lp-bar"><span class="fill ${value<80?'good':''}" style="width:${value}%"></span></span></span><span class="lp-reset" data-reset-wait="${info.resetAt??''}">${escapeHtml(waitText(info.resetAt))}</span>`}
+function compactSourceSubtitle(source,data){if(source==='googleAi'&&data?.planLabel==='Agron')return data.modelName==='GEMINI 4 ARGON'?'Argon':'Agron';if(source==='googleAi'&&data?.tierLabel)return`Gemini（${data.tierLabel}）`;return{googleAi:'Gemini',claude:'OAuth',kimi:'Code'}[source]||SOURCES[source]?.sub||''}
 function groupHiddenByChannel(allAccounts,hiddenAccounts){
   const channelOf=acc=>SOURCES[acc?.source]?.name||acc?.source||'';
   const channelRank=new Map();
   allAccounts.forEach(([,acc],index)=>{const key=channelOf(acc);if(!channelRank.has(key))channelRank.set(key,index)});
-  return hiddenAccounts.map(([id,acc],index)=>({id,acc,index,rank:channelRank.get(channelOf(acc))??Number.MAX_SAFE_INTEGER}))
-    .sort((left,right)=>left.rank!==right.rank?left.rank-right.rank:left.index-right.index)
+  const googleSubRank=(id,acc)=>acc?.source==='googleAi'?(typeof state==='object'&&state?.[id]?.planLabel==='Agron'?0:1):0;
+  return hiddenAccounts.map(([id,acc],index)=>({id,acc,index,rank:channelRank.get(channelOf(acc))??Number.MAX_SAFE_INTEGER,subRank:googleSubRank(id,acc)}))
+    .sort((left,right)=>left.rank!==right.rank?left.rank-right.rank:left.subRank!==right.subRank?left.subRank-right.subRank:left.index-right.index)
     .map(({id,acc})=>[id,acc]);
 }
 function hideAccount(id){if(locked)return;if(!requestDefinitions[id])return;hiddenIds.add(id);saveHidden();render()}
@@ -502,10 +516,8 @@ function renderHiddenPanel(allAccounts,hiddenAccounts){
   select.innerHTML=allAccounts.map(([id])=>`<option value="${id}">${escapeHtml(accountDisplayName(id))}${hiddenIds.has(id)?'（已隐藏）':''}</option>`).join('');
   if(allAccounts.some(([id])=>id===previous))select.value=previous;
   if(!hiddenAccounts.length){$('#hiddenList').innerHTML='<div class="hint">当前没有被隐藏的账号。</div>';return}
-  const quotaAccounts=hiddenAccounts.filter(([id,acc])=>acc.source!=='googleAi'||state[id]?.planLabel==='Agron');
-  if(!quotaAccounts.length){$('#hiddenList').innerHTML='<div class="hint">可通过上方下拉列表恢复已隐藏账号。</div>';return}
-  const grouped=groupHiddenByChannel(allAccounts,quotaAccounts);
-  $('#hiddenList').innerHTML=grouped.map(([id])=>`<div class="hidden-row"><span class="name">${escapeHtml(accountDisplayName(id))}</span><span class="sub" title="${escapeHtml(requestDefinitions[id]?.source==='googleAi'&&state[id]?.planLabel==='Agron'?(state[id].modelName||'GEMINI 4 AGRON'):SOURCES[requestDefinitions[id]?.source]?.sub||'')}">${escapeHtml(compactSourceSubtitle(requestDefinitions[id]?.source,state[id]))}</span><span class="longest">${longestPeriodText(id)}</span><span class="spacer"></span><button onclick="showAccount('${id}')">恢复显示</button></div>`).join('');
+  const grouped=groupHiddenByChannel(allAccounts,hiddenAccounts);
+  $('#hiddenList').innerHTML=grouped.map(([id])=>`<div class="hidden-row"><span class="name">${escapeHtml(accountDisplayName(id))}</span><span class="sub" title="${escapeHtml(requestDefinitions[id]?.source==='googleAi'&&state[id]?.planLabel==='Agron'?(state[id].modelName||'GEMINI 4 AGRON'):requestDefinitions[id]?.source==='googleAi'&&state[id]?.tierLabel?`Gemini（${state[id].tierLabel}）`:SOURCES[requestDefinitions[id]?.source]?.sub||'')}">${escapeHtml(compactSourceSubtitle(requestDefinitions[id]?.source,state[id]))}</span><span class="longest">${longestPeriodText(id)}</span><span class="spacer"></span><button onclick="showAccount('${id}')">恢复显示</button></div>`).join('');
 }
 $('#syncClaudeAccounts').onclick=syncClaudeAccounts;
 loadAppearance();$('#themeSelect').onchange=event=>applyAppearance(event.target.value,$('#modeSelect').value);$('#modeSelect').onchange=event=>applyAppearance($('#themeSelect').value,event.target.value);$('#refreshAll').onclick=()=>refreshFromServer();$('#lockToggle').onclick=toggleLock;$('#saveCurl').onclick=saveCurl;$('#importPayload').onclick=importCurrent;$('#fetchCurrent').onclick=()=>refreshFromServer();$('#clearData').onclick=async()=>{if(locked){alert('请先解锁编辑（点击右上角 🔒 图标）');return}if(!confirm('确认清除所有本地缓存数据？\n\n服务器保存的账号配置和最后一次成功的查询结果不会被清除。'))return;localStorage.removeItem('coding-plan-quota-snapshot');Object.keys(state).forEach(key=>delete state[key]);await save();render()};$('#addVolcAccount').onclick=addVolcAccount;$('#addGoogleAccount').onclick=addGoogleAccount;$('#restoreHidden').onclick=()=>{if(locked)return;const id=$('#hiddenSelect').value;if(!id){alert('请选择要恢复显示的账号');return}showAccount(id)};setInterval(updateWaits,1000);const AUTO_REFRESH_MS=5*60*1000,AUTO_REFRESH_LIMIT=99;let autoRefreshCount=0,autoRefreshRunning=false;const autoRefreshTimer=setInterval(async()=>{if(autoRefreshRunning)return;if(autoRefreshCount>=AUTO_REFRESH_LIMIT){clearInterval(autoRefreshTimer);return}autoRefreshRunning=true;autoRefreshCount++;try{await refreshFromServer()}finally{autoRefreshRunning=false}if(autoRefreshCount>=AUTO_REFRESH_LIMIT)clearInterval(autoRefreshTimer)},AUTO_REFRESH_MS);(async()=>{document.body.classList.add('locked');await load();render();await loadRequests();await loadCachedResults();render();await refreshFromServer();render()})();

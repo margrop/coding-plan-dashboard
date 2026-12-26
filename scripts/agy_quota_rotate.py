@@ -194,11 +194,16 @@ def account_usable(row, now, allow_model):
     comparable without weakening the explicit-window contract.
     """
     if row.get('ok') is True:
-        remaining = remaining_percent(row.get('fiveHour'))
-        weekly = remaining_percent(row.get('weekly'))
-        if remaining is None or weekly is None:
-            return None
         if not -30 <= freshness(row, now) <= 120:
+            return None
+        weekly = remaining_percent(row.get('weekly'))
+        if weekly is None:
+            return None
+        if row.get('weeklyOnly') is True and row.get('fiveHour') is None:
+            reset = reset_seconds(row.get('weekly'), now)
+            return weekly, (math.inf if reset is None else reset)
+        remaining = remaining_percent(row.get('fiveHour'))
+        if remaining is None:
             return None
         resets = [value for value in (
             reset_seconds(row.get('fiveHour'), now),

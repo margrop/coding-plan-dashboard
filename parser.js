@@ -398,13 +398,26 @@ function normalizeGoogleAi(payload) {
     const { modelId, ...quota } = geminiModel;
     geminiPeriods.push({ ...quota, name: 'gemini-model', label: `${modelId} · 模型额度` });
   }
+  const hasProModels = [...allModels.keys()].some(id => /^(claude|gpt)-/i.test(id)
+    || /^gemini-\d+(?:\.\d+)*-(?:neon|carbon)\b/i.test(id));
+  const hasProGroups = groups.some(item => {
+    const name = String(item.displayName || '').toLowerCase();
+    if (name && !isArgon(name) && !name.includes('gemini')) return true;
+    return Array.isArray(item.buckets) && item.buckets.some(bucket => /^3p-/i.test(String(bucket?.bucketId || '')));
+  });
+  const tierLabel = supportsAgron ? null
+    : (hasProGroups || hasProModels) ? 'Pro'
+    : windows.has('5h') ? 'Trial'
+    : windows.has('weekly') ? 'Starter'
+    : null;
+  const tierInfo = tierLabel ? { tierLabel } : {};
   const periods = (supportsAgron ? ['weekly', '5h'] : ['5h', 'weekly'])
     .filter(name => windows.has(name)).map(name => windows.get(name));
   if (periods.length) {
     const used = supportsAgron ? periods[0].usedPercent : Math.max(...periods.map(item => item.usedPercent));
     if (supportsAgron) for (const item of periods)
       item.label = `${modelName} · ${item.name === 'weekly' ? '周限额' : '5小时限额'}`;
-    return { limit: 100, used, remaining: 100 - used, unit: '%', periods: [...periods, ...geminiPeriods], ...modelDetails,
+    return { limit: 100, used, remaining: 100 - used, unit: '%', periods: [...periods, ...geminiPeriods], ...modelDetails, ...tierInfo,
       ...(supportsAgron ? { modelId: agronModels[0][0], modelName, planLabel: 'Agron',
         quotaSource: 'agron', primaryPeriodName: periods[0].name } : {}), updatedAt: Date.now() };
   }
@@ -413,7 +426,7 @@ function normalizeGoogleAi(payload) {
   const { modelId, ...selected } = models[0];
   if (supportsAgron) selected.label = `${modelName} · 模型额度`;
   return { limit: 100, used: selected.usedPercent, remaining: selected.remainingPercent,
-    unit: '%', periods: [selected, ...geminiPeriods], ...modelDetails, modelId, quotaSource: 'model',
+    unit: '%', periods: [selected, ...geminiPeriods], ...modelDetails, ...tierInfo, modelId, quotaSource: 'model',
     ...(supportsAgron ? { modelName, planLabel: 'Agron', primaryPeriodName: selected.name } : {}),
     updatedAt: Date.now() };
 }
